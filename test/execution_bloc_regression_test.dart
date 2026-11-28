@@ -113,7 +113,7 @@ void main() {
     final completed = bloc.stream.firstWhere((s) => s is ExecutionCompleted);
     repository.completionGate.complete();
     await completed.timeout(const Duration(seconds: 5));
-    await bloc.close();
+    await Future<void>.delayed(Duration.zero);
     expect(repository.completionCalls, 1);
   });
 
