@@ -77,6 +77,10 @@ class ExecutionInitial extends ExecutionState {
   const ExecutionInitial();
 }
 
+class ExecutionStartFailure extends ExecutionState {
+  const ExecutionStartFailure({required Task super.task});
+}
+
 class ExecutionRunning extends ExecutionState {
   const ExecutionRunning(
       {required Task super.task, required super.elapsedSeconds});
@@ -85,6 +89,11 @@ class ExecutionRunning extends ExecutionState {
 class ExecutionPausedState extends ExecutionState {
   const ExecutionPausedState(
       {required Task super.task, required super.elapsedSeconds});
+}
+
+class ExecutionCompletionFailure extends ExecutionPausedState {
+  const ExecutionCompletionFailure(
+      {required super.task, required super.elapsedSeconds});
 }
 
 class ExecutionFinishing extends ExecutionState {
@@ -121,41 +130,63 @@ class ExecutionBloc extends Bloc<ExecutionEvent, ExecutionState> {
   })  : _repository = repository,
         _notificationService = notificationService,
         super(const ExecutionInitial()) {
-    on<ExecutionStarted>(_onStarted);
-    on<ExecutionPaused>(_onPaused);
-    on<_PauseForExit>(_onPauseForExit);
-    on<ExecutionResumed>(_onResumed);
-    on<ExecutionStopped>(_onStopped);
-    on<ExecutionSkipped>(_onSkipped);
-    on<ExecutionCancelled>(_onCancelled);
-    on<ExecutionRescheduled>(_onRescheduled);
-    on<ExecutionFinished>(_onFinished);
-    on<_ExecutionTicked>(_onTicked);
+    // A single event queue prevents pause, finish and timer ticks from
+    // modifying the same persisted session concurrently.
+    on<ExecutionEvent>(_onEvent,
+        transformer: (events, mapper) => events.asyncExpand(mapper));
+  }
+
+  Future<void> _onEvent(
+      ExecutionEvent event, Emitter<ExecutionState> emit) async {
+    if (event is ExecutionStarted) return _onStarted(event, emit);
+    if (event is ExecutionPaused) return _onPaused(event, emit);
+    if (event is _PauseForExit) return _onPauseForExit(event, emit);
+    if (event is ExecutionResumed) return _onResumed(event, emit);
+    if (event is ExecutionStopped) return _onStopped(event, emit);
+    if (event is ExecutionSkipped) return _onSkipped(event, emit);
+    if (event is ExecutionCancelled) return _onCancelled(event, emit);
+    if (event is ExecutionRescheduled) return _onRescheduled(event, emit);
+    if (event is ExecutionFinished) return _onFinished(event, emit);
+    if (event is _ExecutionTicked) _onTicked(event, emit);
   }
 
   @override
   Future<void> close() async {
     _timer?.cancel();
-    if (state is ExecutionRunning && state.task != null) {
-      await _repository.pauseFocusSession(state.task!.id, _currentElapsed());
+    try {
+      if (state is ExecutionRunning && state.task != null) {
+        await _repository.pauseFocusSession(state.task!.id, _currentElapsed());
+      }
+    } finally {
+      await super.close();
+      _timer?.cancel();
     }
-    await super.close();
   }
 
   Future<void> _onStarted(
       ExecutionStarted event, Emitter<ExecutionState> emit) async {
+    if (state is! ExecutionInitial && state is! ExecutionStartFailure) return;
     _timer?.cancel();
     _timeExpiredNotified = false;
+    _baseElapsedSeconds = 0;
+    _runningSinceUtc = null;
 
     // Atualizar estado da tarefa no banco
     try {
       await _repository.startTask(event.task.id);
       _baseElapsedSeconds = await _repository.startFocusSession(event.task.id);
       _runningSinceUtc = DateTime.now().toUtc();
-      // Cancelar notificação de início se existir
+    } catch (_) {
+      emit(ExecutionStartFailure(task: event.task));
+      return;
+    }
+
+    // A notification failure must not invalidate a persisted focus session.
+    try {
       await _notificationService.cancelNotification(event.task.id);
-    } catch (e) {
-      // Log erro?
+      await _notificationService.cancelNotification('start_${event.task.id}');
+    } catch (_) {
+      // Notification permissions are optional.
     }
 
     emit(ExecutionRunning(
@@ -220,44 +251,44 @@ class ExecutionBloc extends Bloc<ExecutionEvent, ExecutionState> {
     emit(const ExecutionInitial());
   }
 
-  void _onSkipped(ExecutionSkipped event, Emitter<ExecutionState> emit) async {
+  Future<void> _onSkipped(ExecutionSkipped event, Emitter<ExecutionState> emit) async {
+    if (state is! ExecutionRunning && state is! ExecutionPausedState) return;
     _timer?.cancel();
     final task = state.task;
     if (task != null) {
-      await _repository.clearFocusSession(task.id);
       await _repository.skipTask(task.id);
     }
     emit(const ExecutionInitial());
   }
 
-  void _onRescheduled(
+  Future<void> _onRescheduled(
       ExecutionRescheduled event, Emitter<ExecutionState> emit) async {
+    if (state is! ExecutionRunning && state is! ExecutionPausedState) return;
     _timer?.cancel();
     final task = state.task;
     if (task != null) {
-      await _repository.clearFocusSession(task.id);
       await _repository.rescheduleTask(task.id, event.newDate);
     }
     emit(const ExecutionInitial());
   }
 
-  void _onCancelled(
+  Future<void> _onCancelled(
       ExecutionCancelled event, Emitter<ExecutionState> emit) async {
+    if (state is! ExecutionRunning && state is! ExecutionPausedState) return;
     _timer?.cancel();
     final task = state.task;
     if (task != null) {
-      await _repository.clearFocusSession(task.id);
       await _repository.cancelTask(task.id);
     }
     emit(const ExecutionInitial());
   }
 
-  void _onFinished(
+  Future<void> _onFinished(
       ExecutionFinished event, Emitter<ExecutionState> emit) async {
+    if (state is! ExecutionRunning && state is! ExecutionPausedState) return;
     _timer?.cancel();
 
-    final task = state.task;
-    if (task == null) return;
+    final task = state.task!;
 
     final elapsed =
         state is ExecutionRunning ? _currentElapsed() : state.elapsedSeconds;
@@ -268,11 +299,16 @@ class ExecutionBloc extends Bloc<ExecutionEvent, ExecutionState> {
       elapsedSeconds: elapsed,
     ));
 
+    _baseElapsedSeconds = elapsed;
+    _runningSinceUtc = null;
     try {
+      // Freeze the persisted timer before attempting completion, so a
+      // retry doesn't count time spent waiting for storage.
+      await _repository.pauseFocusSession(task.id, elapsed);
       await _repository.completeTask(task.id, totalMinutes);
-      await _repository.clearFocusSession(task.id);
-    } catch (e) {
-      // Log erro
+    } catch (_) {
+      emit(ExecutionCompletionFailure(task: task, elapsedSeconds: elapsed));
+      return;
     }
 
     emit(ExecutionCompleted(
@@ -285,17 +321,17 @@ class ExecutionBloc extends Bloc<ExecutionEvent, ExecutionState> {
   }
 
   void _onTicked(_ExecutionTicked event, Emitter<ExecutionState> emit) {
-    if (state.task == null) return;
+    if (state is! ExecutionRunning) return;
 
+    final elapsed = _currentElapsed();
     emit(ExecutionRunning(
       task: state.task!,
-      elapsedSeconds:
-          state is ExecutionRunning ? _currentElapsed() : event.elapsedSeconds,
+      elapsedSeconds: elapsed,
     ));
 
     // Verificar se o tempo acabou
     final totalSeconds = (state.task!.duracaoMinutos) * 60;
-    if (event.elapsedSeconds >= totalSeconds && !_timeExpiredNotified) {
+    if (elapsed >= totalSeconds && !_timeExpiredNotified) {
       _timeExpiredNotified = true;
       _notificationService.showImmediateNotification(
         title: "Tempo Esgotado! ⏰",

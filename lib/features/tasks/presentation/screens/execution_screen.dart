@@ -45,6 +45,12 @@ class _ExecutionView extends StatelessWidget {
             const SnackBar(content: Text('Tarefa concluída! Parabéns! 🚀')),
           );
           Navigator.of(context).pop();
+        } else if (state is ExecutionCompletionFailure) {
+          ScaffoldMessenger.of(context).showSnackBar(
+            const SnackBar(
+              content: Text('Não foi possível guardar a conclusão. Tente novamente.'),
+            ),
+          );
         } else if (state is ExecutionInitial) {
           // Se voltou ao estado inicial (por skip ou cancel), fecha a tela
           // (desde que não seja o initial logo na entrada, mas o Bloc começa Initial...
@@ -69,7 +75,10 @@ class _ExecutionView extends StatelessWidget {
           scrolledUnderElevation: 0,
           leading: IconButton(
             icon: const Icon(Icons.close),
+            tooltip: 'Sair do modo foco',
             onPressed: () async {
+              final bloc = context.read<ExecutionBloc>();
+              if (bloc.state is ExecutionFinishing) return;
               final shouldPop = await showDialog<bool>(
                 context: context,
                 builder: (context) => AlertDialog(
@@ -99,6 +108,9 @@ class _ExecutionView extends StatelessWidget {
           actions: [
             PopupMenuButton<String>(
               onSelected: (value) async {
+                final bloc = context.read<ExecutionBloc>();
+                if (bloc.state is! ExecutionRunning &&
+                    bloc.state is! ExecutionPausedState) return;
                 if (value == 'skip') {
                   context.read<ExecutionBloc>().add(ExecutionSkipped());
                 } else if (value == 'cancel') {
@@ -116,9 +128,7 @@ class _ExecutionView extends StatelessWidget {
                         TextButton(
                           onPressed: () {
                             Navigator.of(context).pop();
-                            context
-                                .read<ExecutionBloc>()
-                                .add(ExecutionCancelled());
+                            if (!bloc.isClosed) bloc.add(ExecutionCancelled());
                           },
                           child: const Text('Sim, Cancelar'),
                         ),
@@ -136,7 +146,7 @@ class _ExecutionView extends StatelessWidget {
                     context: context,
                     initialDate: now.add(const Duration(days: 1)),
                     firstDate: now,
-                    lastDate: DateTime(now.year + 1),
+                    lastDate: DateTime(now.year + 1, now.month, now.day),
                   );
 
                   if (pickedDate != null && context.mounted) {
@@ -151,9 +161,13 @@ class _ExecutionView extends StatelessWidget {
                         pickedTime.hour,
                         pickedTime.minute,
                       );
-                      context
-                          .read<ExecutionBloc>()
-                          .add(ExecutionRescheduled(newDateTime));
+                      if (newDateTime.isBefore(AppTimeZone.now())) {
+                        ScaffoldMessenger.of(context).showSnackBar(
+                          const SnackBar(content: Text('Escolha um horário futuro.')),
+                        );
+                        return;
+                      }
+                      bloc.add(ExecutionRescheduled(newDateTime));
                     }
                   }
                 }
@@ -199,13 +213,40 @@ class _ExecutionView extends StatelessWidget {
               return const Center(child: CircularProgressIndicator());
             }
 
+            if (state is ExecutionStartFailure) {
+              return Center(
+                child: Padding(
+                  padding: const EdgeInsets.all(24),
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      const Icon(Icons.error_outline, size: 40),
+                      const SizedBox(height: 12),
+                      const Text(
+                        'Não foi possível iniciar a sessão de foco.',
+                        textAlign: TextAlign.center,
+                      ),
+                      const SizedBox(height: 16),
+                      FilledButton(
+                        onPressed: () => context
+                            .read<ExecutionBloc>()
+                            .add(ExecutionStarted(state.task!)),
+                        child: const Text('Tentar novamente'),
+                      ),
+                    ],
+                  ),
+                ),
+              );
+            }
+
             final task = state.task!;
             final totalSeconds = (task.duracaoMinutos) * 60;
             final elapsed = state.elapsedSeconds;
             // Calcular progresso inverso (vai diminuindo)
             // Se elapsed > total (overtime), progresso fica cheio ou outra cor
-            double progress = 1.0 - (elapsed / totalSeconds);
-            if (progress < 0) progress = 0;
+            final progress = totalSeconds <= 0
+                ? 0.0
+                : (1.0 - elapsed / totalSeconds).clamp(0.0, 1.0).toDouble();
 
             final remainingSeconds = state.remainingSeconds;
             final isOvertime = remainingSeconds < 0;
@@ -245,7 +286,20 @@ class _ExecutionView extends StatelessWidget {
                             textAlign: TextAlign.center,
                           ),
                         ],
-                        const SizedBox(height: 24),
+                        const SizedBox(height: 16),
+                        if (state is ExecutionPausedState)
+                          Padding(
+                            padding: const EdgeInsets.only(bottom: 12),
+                            child: Text(
+                              state is ExecutionCompletionFailure
+                                  ? 'Conclusão não guardada. Tente novamente.'
+                                  : 'Sessão pausada',
+                              textAlign: TextAlign.center,
+                              style: TextStyle(
+                                color: Theme.of(context).colorScheme.onSurfaceVariant,
+                              ),
+                            ),
+                          ),
                         Stack(
                           alignment: Alignment.center,
                           children: [
@@ -331,7 +385,9 @@ class _ExecutionView extends StatelessWidget {
                                           .add(ExecutionFinished());
                                     },
                               icon: const Icon(Icons.check),
-                              label: const Text('Concluir'),
+                              label: Text(state is ExecutionCompletionFailure
+                                  ? 'Tentar concluir novamente'
+                                  : 'Concluir'),
                             ),
                           ],
                         ),

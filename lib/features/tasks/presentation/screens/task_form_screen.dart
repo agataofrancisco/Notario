@@ -80,7 +80,7 @@ class _TaskFormScreenState extends State<TaskFormScreen> {
       firstDate: DateTime(2020),
       lastDate: DateTime(2100),
     );
-    if (pickedDate != null && pickedDate != _startDate) {
+    if (mounted && pickedDate != null && pickedDate != _startDate) {
       setState(() {
         _startDate = pickedDate;
       });
@@ -92,7 +92,7 @@ class _TaskFormScreenState extends State<TaskFormScreen> {
       context: context,
       initialTime: _startTime,
     );
-    if (pickedTime != null && pickedTime != _startTime) {
+    if (mounted && pickedTime != null && pickedTime != _startTime) {
       setState(() {
         _startTime = pickedTime;
       });
@@ -136,6 +136,7 @@ class _TaskFormScreenState extends State<TaskFormScreen> {
   }
 
   void _performSave() {
+    if (_isLoading || _isValidating) return;
     if (_formKey.currentState!.validate()) {
       if (!_validateDeadline()) return;
       final authState = context.read<AuthBloc>().state;
@@ -148,8 +149,8 @@ class _TaskFormScreenState extends State<TaskFormScreen> {
 
       if (widget.isEditing) {
         final updatedTask = widget.task!.copyWith(
-          titulo: _titleController.text,
-          descricao: _descriptionController.text,
+          titulo: _titleController.text.trim(),
+          descricao: _descriptionController.text.trim(),
           dataInicio: finalDateTime,
           duracaoMinutos: _durationMinutes,
           prioridade: _priority,
@@ -166,8 +167,8 @@ class _TaskFormScreenState extends State<TaskFormScreen> {
         final newTask = Task(
           id: const Uuid().v4(),
           userId: authState.user.uid,
-          titulo: _titleController.text,
-          descricao: _descriptionController.text,
+          titulo: _titleController.text.trim(),
+          descricao: _descriptionController.text.trim(),
           dataInicio: finalDateTime,
           dataFim: finalDateTime.add(Duration(minutes: _durationMinutes)),
           duracaoMinutos: _durationMinutes,
@@ -190,6 +191,7 @@ class _TaskFormScreenState extends State<TaskFormScreen> {
   }
 
   void _validateDay() {
+    if (_isLoading || _isValidating) return;
     if (!_formKey.currentState!.validate()) return;
     if (!_validateDeadline()) return;
 
@@ -420,24 +422,17 @@ class _TaskFormScreenState extends State<TaskFormScreen> {
       ),
       body: BlocListener<TaskBloc, TaskState>(
         listener: (context, state) {
-          if (state is TaskOperationSuccess) {
+          if (state is TaskOperationSuccess && _isLoading) {
             setState(() => _isLoading = false);
-            // Voltar para o dashboard/tela anterior
+            ScaffoldMessenger.of(context).showSnackBar(
+              SnackBar(
+                content: Text(state.message),
+                duration: const Duration(seconds: 2),
+              ),
+            );
             Navigator.of(context).pop();
-            // Mostrar mensagem de sucesso
-            Future.delayed(const Duration(milliseconds: 100), () {
-              if (context.mounted) {
-                ScaffoldMessenger.of(context).showSnackBar(
-                  SnackBar(
-                    content: Text(state.message),
-                    backgroundColor: Colors.green,
-                    duration: const Duration(seconds: 2),
-                  ),
-                );
-              }
-            });
           }
-          if (state is TaskError) {
+          if (state is TaskError && (_isLoading || _isValidating)) {
             setState(() {
               _isLoading = false;
               _isValidating = false;
@@ -449,7 +444,7 @@ class _TaskFormScreenState extends State<TaskFormScreen> {
               ),
             );
           }
-          if (state is TaskValidationResult) {
+          if (state is TaskValidationResult && _isValidating) {
             setState(() => _isValidating = false);
             _showValidationResult(state);
           }
@@ -750,8 +745,8 @@ class _TaskFormScreenState extends State<TaskFormScreen> {
                     ],
                     const SizedBox(height: 24),
                     ElevatedButton.icon(
-                      onPressed: _isLoading ? null : _submitForm,
-                      icon: _isLoading
+                      onPressed: (_isLoading || _isValidating) ? null : _submitForm,
+                      icon: (_isLoading || _isValidating)
                           ? const SizedBox(
                               width: 20,
                               height: 20,
@@ -759,7 +754,13 @@ class _TaskFormScreenState extends State<TaskFormScreen> {
                             )
                           : Icon(widget.isEditing ? Icons.save : Icons.add),
                       label: Text(
-                        widget.isEditing ? 'Salvar Alterações' : 'Criar Tarefa',
+                        _isValidating
+                            ? 'A validar disponibilidade…'
+                            : _isLoading
+                                ? 'A guardar…'
+                                : widget.isEditing
+                                    ? 'Guardar alterações'
+                                    : 'Criar tarefa',
                         style: const TextStyle(fontSize: 16),
                       ),
                       style: ElevatedButton.styleFrom(
