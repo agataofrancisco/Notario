@@ -209,6 +209,38 @@ class TaskRepository {
     );
   }
 
+  /// Apply remote acknowledgement without replacing task content. A local
+  /// edit made during the network request must remain pending.
+  Future<void> acknowledgeSync(Task snapshot, Task remoteResult,
+      {required bool fullySynced}) async {
+    final db = await _dbHelper.database;
+    await db.transaction((txn) async {
+      if (remoteResult.googleEventId != null) {
+        await txn.update(
+          'tasks',
+          {
+            'google_event_id': remoteResult.googleEventId,
+            'sincronizado': remoteResult.googleCalendarSynced ? 1 : 0,
+          },
+          where: 'id = ? AND user_id = ? AND google_event_id IS NULL',
+          whereArgs: [snapshot.id, snapshot.userId],
+        );
+      }
+      if (fullySynced) {
+        await txn.update(
+          'tasks',
+          {'sync_status': SyncStatus.synced.toJson()},
+          where: 'id = ? AND user_id = ? AND atualizado_em = ?',
+          whereArgs: [
+            snapshot.id,
+            snapshot.userId,
+            snapshot.atualizadoEm.toUtc().toIso8601String(),
+          ],
+        );
+      }
+    });
+  }
+
   /// Import is idempotent by the Google ID. It intentionally does not mark a
   /// remote record as pending: downloading from Google must work offline later
   /// without echoing the item back as a newly-created event.
