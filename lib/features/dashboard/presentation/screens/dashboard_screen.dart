@@ -278,8 +278,11 @@ class _DashboardScreenState extends State<DashboardScreen> {
         onRefresh: () async => _loadTasksForSelectedDate(),
         child: BlocBuilder<TaskBloc, TaskState>(
           builder: (context, state) {
-            final allTasks =
-                state is TaskDayLoaded ? state.tasks : const <Task>[];
+            final isCurrentDay = state is TaskDayLoaded &&
+                DateUtils.isSameDay(state.date, _selectedDate);
+            final allTasks = isCurrentDay && state is TaskDayLoaded
+                ? state.tasks
+                : const <Task>[];
             final visibleTasks = allTasks.where((t) => !t.isCancelada).toList();
             final completedTasks =
                 allTasks.where((t) => t.isConcluida || t.isPulada).toList();
@@ -394,7 +397,7 @@ class _DashboardScreenState extends State<DashboardScreen> {
                         ),
                       ),
                     ),
-                    if (state is TaskDayLoaded && state.guidance.planComplete)
+                    if (isCurrentDay && state is TaskDayLoaded && state.guidance.planComplete)
                       SliverToBoxAdapter(
                         child: _buildGuidanceCard(context, state.guidance),
                       ),
@@ -453,7 +456,8 @@ class _DashboardScreenState extends State<DashboardScreen> {
                           ),
                         ),
                       ),
-                    if (state is TaskInitial || state is TaskLoading)
+                    if (state is TaskInitial || state is TaskLoading ||
+                        (state is TaskDayLoaded && !isCurrentDay))
                       const SliverFillRemaining(
                         child: Center(
                           child: CircularProgressIndicator(
