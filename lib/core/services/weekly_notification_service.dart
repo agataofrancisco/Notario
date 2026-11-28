@@ -17,16 +17,23 @@ class WeeklyNotificationService {
   final NotificationService _notificationService = NotificationService();
 
   Timer? _weeklyTimer;
+  String? _activeUser;
   bool _isInitialized = false;
 
   /// Inicializar serviço de notificações semanais
   Future<void> initialize(String userId) async {
-    if (_isInitialized) return;
-
-    await _notificationService.initialize();
-    await _scheduleWeeklyNotifications(userId);
-
-    _isInitialized = true;
+    if (_activeUser == userId) return;
+    stop();
+    _activeUser = userId;
+    try {
+      await _notificationService.initialize();
+      if (_activeUser != userId) return;
+      await _scheduleWeeklyNotifications(userId);
+      if (_activeUser == userId) _isInitialized = true;
+    } catch (_) {
+      if (_activeUser == userId) stop();
+      rethrow;
+    }
   }
 
   /// Agendar notificações semanais automáticas
@@ -56,14 +63,12 @@ class WeeklyNotificationService {
     // Calcular tempo até a próxima notificação
     final timeUntilNext = finalSummaryTime.difference(now);
 
-    // Agendar timer para executar semanalmente
-    _weeklyTimer = Timer.periodic(const Duration(days: 7), (timer) async {
+    // Use one cancellable timer. Schedule the next run only after the
+    // current one finishes, avoiding duplicate or overlapping summaries.
+    _weeklyTimer = Timer(timeUntilNext, () async {
+      if (_activeUser != userId) return;
       await _sendWeeklySummary(userId);
-    });
-
-    // Agendar primeira execução
-    Timer(timeUntilNext, () async {
-      await _sendWeeklySummary(userId);
+      if (_activeUser == userId) await _scheduleWeeklyNotifications(userId);
     });
 
     // Agendar notificação de planejamento (domingo às 19h)
@@ -103,8 +108,7 @@ class WeeklyNotificationService {
       final lastNotificationStr = prefs.getString('last_weekly_notification');
 
       if (lastNotificationStr == null) {
-        // Primeira vez - agendar notificações
-        await _scheduleWeeklyNotifications(userId);
+        // initialize() already scheduled the first notification.
         return;
       }
 
@@ -126,6 +130,7 @@ class WeeklyNotificationService {
   void stop() {
     _weeklyTimer?.cancel();
     _weeklyTimer = null;
+    _activeUser = null;
     _isInitialized = false;
   }
 
