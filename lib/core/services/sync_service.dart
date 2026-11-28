@@ -126,10 +126,8 @@ class SyncService {
 
         // Keep the assigned Google event ID even while Firestore is pending,
         // otherwise every retry would create a duplicate Calendar event.
-        await _local.update(synced);
-        if (firestoreSynced && remoteSynced) {
-          await _local.markAsSynced(synced.id);
-        }
+        await _local.acknowledgeSync(task, synced,
+            fullySynced: firestoreSynced && remoteSynced);
       }
       await _progressBackup.sync(userId);
     } catch (error) {
