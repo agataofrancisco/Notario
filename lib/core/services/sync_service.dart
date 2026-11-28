@@ -33,6 +33,8 @@ class SyncService {
   final GoogleCalendarService _calendar;
   final NotificationService _notifications;
   final ProgressBackupService _progressBackup;
+  final Map<String, Future<void>> _pendingSync = {};
+  final Map<String, Future<void>> _pendingCache = {};
   bool _isSyncing = false;
   Timer? _syncTimer;
   Future<void> _remoteOperationQueue = Future<void>.value();
@@ -49,8 +51,10 @@ class SyncService {
   void startPeriodicSync(String userId,
       {Duration interval = const Duration(minutes: 5)}) {
     _syncTimer?.cancel();
-    _syncTimer = Timer.periodic(interval, (_) => syncUser(userId));
-    syncUser(userId);
+    _syncTimer = Timer.periodic(interval, (_) {
+      unawaited(syncUser(userId));
+    });
+    unawaited(syncUser(userId));
   }
 
   void stopPeriodicSync() {
@@ -58,8 +62,11 @@ class SyncService {
     _syncTimer = null;
   }
 
-  Future<void> syncUser(String userId) async {
-    return _serializeRemoteOperation(() => _syncUser(userId));
+  Future<void> syncUser(String userId) {
+    return _pendingSync.putIfAbsent(userId, () {
+      return _serializeRemoteOperation(() => _syncUser(userId))
+          .whenComplete(() => _pendingSync.remove(userId));
+    });
   }
 
   Future<void> _syncUser(String userId) async {
@@ -162,9 +169,12 @@ class SyncService {
 
   /// Cache an offline planning window after login. Individual-day refreshes
   /// remain available from the dashboard.
-  Future<void> refreshGoogleCache(String userId) async {
-    if (!await _calendar.isConnected) return;
-    return _serializeRemoteOperation(() => _refreshGoogleCache(userId));
+  Future<void> refreshGoogleCache(String userId) {
+    return _pendingCache.putIfAbsent(userId, () {
+      return _serializeRemoteOperation(() async {
+        if (await _calendar.isConnected) await _refreshGoogleCache(userId);
+      }).whenComplete(() => _pendingCache.remove(userId));
+    });
   }
 
   Future<void> _refreshGoogleCache(String userId) async {
@@ -182,13 +192,15 @@ class SyncService {
 
   /// Imports into the same local entity consumed by focus mode/notifications.
   Future<void> importGoogleDay(String userId, DateTime date) async {
-    if (!await _calendar.isConnected) {
-      throw const GoogleCalendarException(
-        GoogleCalendarFailure.disconnected,
-        'Liga o Google Calendar para importar eventos e tarefas.',
-      );
-    }
-    return _serializeRemoteOperation(() => _importGoogleDay(userId, date));
+    return _serializeRemoteOperation(() async {
+      if (!await _calendar.isConnected) {
+        throw const GoogleCalendarException(
+          GoogleCalendarFailure.disconnected,
+          'Liga o Google Calendar para importar eventos e tarefas.',
+        );
+      }
+      await _importGoogleDay(userId, date);
+    });
   }
 
   Future<void> _importGoogleDay(String userId, DateTime date) async {
