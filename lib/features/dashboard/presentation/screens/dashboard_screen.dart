@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:flutter_bloc/flutter_bloc.dart';
 import '../../../auth/presentation/bloc/auth_bloc.dart';
@@ -9,7 +10,7 @@ import '../../../tasks/presentation/screens/task_form_screen.dart';
 import '../../../tasks/presentation/screens/execution_screen.dart';
 import '../../../tasks/presentation/widgets/task_list_item.dart';
 import '../../../tasks/presentation/widgets/day_summary_dialog.dart';
-import '../bloc/stats_bloc.dart';
+import '../../../../core/services/weekly_notification_service.dart';
 import '../../../notes/presentation/screens/note_list_screen.dart';
 import '../../../notes/presentation/screens/note_form_screen.dart';
 import '../widgets/dashboard_hero.dart';
@@ -34,19 +35,62 @@ class _DashboardScreenState extends State<DashboardScreen> {
   bool _isLoadingGoogleEvents = false;
   bool _calendarConnected = false;
   final Set<String> _dismissedGuidance = {};
+  late final SyncService _syncService;
+  late final WeeklyNotificationService _weeklyService;
+  Timer? _dateLoadDebounce;
 
   @override
   void initState() {
     super.initState();
+    _syncService = context.read<SyncService>();
+    _weeklyService = context.read<WeeklyNotificationService>();
     _loadTasksForSelectedDate();
-    _loadWeeklyStats();
-    WidgetsBinding.instance.addPostFrameCallback((_) => _checkCalendarStatus());
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted) unawaited(_initializeSession());
+    });
   }
 
-  Future<void> _checkCalendarStatus() async {
-    final calendarService = context.read<GoogleCalendarService>();
-    final connected = await calendarService.isConnected;
-    if (mounted) setState(() => _calendarConnected = connected);
+  @override
+  void dispose() {
+    _dateLoadDebounce?.cancel();
+    _syncService.stopPeriodicSync();
+    _weeklyService.stop();
+    super.dispose();
+  }
+
+  Future<void> _initializeSession() async {
+    final auth = context.read<AuthBloc>().state;
+    if (auth is! AuthAuthenticated) return;
+    final userId = auth.user.uid;
+    final calendar = context.read<GoogleCalendarService>();
+    final connected = await calendar.isConnected;
+    if (!mounted) return;
+    setState(() => _calendarConnected = connected);
+
+    // Each stage is optional; failures must not stop local usage or the
+    // subsequent maintenance stages. Never run this from build().
+    try {
+      await _weeklyService.initialize(userId);
+      if (!mounted) return;
+      await _weeklyService.checkAndSendMissedNotifications(userId);
+    } catch (error) {
+      debugPrint('Weekly maintenance deferred: $error');
+    }
+    if (!mounted) return;
+    try {
+      await _syncService.restoreLocalNotifications(userId);
+    } catch (error) {
+      debugPrint('Reminder restoration deferred: $error');
+    }
+    if (!mounted) return;
+    try {
+      await _syncService.refreshGoogleCache(userId);
+      if (!mounted) return;
+      _loadTasksForSelectedDate();
+    } catch (error) {
+      debugPrint('Google cache deferred: $error');
+    }
+    if (mounted) _syncService.startPeriodicSync(userId);
   }
 
   void _loadTasksForSelectedDate() {
@@ -63,19 +107,21 @@ class _DashboardScreenState extends State<DashboardScreen> {
     final calendarService = context.read<GoogleCalendarService>();
     final syncService = context.read<SyncService>();
     final authState = context.read<AuthBloc>().state;
-    if (!await calendarService.isConnected) {
-      if (mounted) setState(() => _calendarConnected = false);
-      return;
-    }
+    final date = _selectedDate;
     setState(() {
       _isLoadingGoogleEvents = true;
       _googleAgendaError = null;
     });
     try {
+      if (!await calendarService.isConnected) {
+        if (mounted) setState(() => _calendarConnected = false);
+        return;
+      }
+      if (!mounted) return;
       if (authState is AuthAuthenticated) {
-        await syncService.importGoogleDay(authState.user.uid, _selectedDate);
+        await syncService.importGoogleDay(authState.user.uid, date);
         if (!mounted) return;
-        await syncService.syncUser(authState.user.uid);
+        unawaited(syncService.syncUser(authState.user.uid));
       }
       if (!mounted) return;
       _loadTasksForSelectedDate();
@@ -109,12 +155,12 @@ class _DashboardScreenState extends State<DashboardScreen> {
       if (!mounted) return;
       setState(() => _calendarConnected = connected);
       if (connected && authState is AuthAuthenticated) {
-        await syncService.refreshGoogleCache(authState.user.uid);
-        if (!mounted) return;
         await syncService.importGoogleDay(authState.user.uid, _selectedDate);
         if (!mounted) return;
-        await syncService.syncUser(authState.user.uid);
         _loadTasksForSelectedDate();
+        // The full offline cache and outgoing sync are not required to
+        // display the selected day.
+        unawaited(_refreshAfterConnect(syncService, authState.user.uid));
       }
     } catch (error) {
       if (mounted) {
@@ -125,6 +171,17 @@ class _DashboardScreenState extends State<DashboardScreen> {
       }
     } finally {
       if (mounted) setState(() => _isLoadingGoogleEvents = false);
+    }
+  }
+
+  Future<void> _refreshAfterConnect(SyncService sync, String userId) async {
+    try {
+      await sync.refreshGoogleCache(userId);
+      if (!mounted) return;
+      _loadTasksForSelectedDate();
+      await sync.syncUser(userId);
+    } catch (error) {
+      debugPrint('Google cache deferred: $error');
     }
   }
 
@@ -149,21 +206,6 @@ class _DashboardScreenState extends State<DashboardScreen> {
     if (confirmed != true || !mounted) return;
     await calendarService.disconnect();
     if (mounted) setState(() => _calendarConnected = false);
-  }
-
-  void _loadWeeklyStats() {
-    final authState = context.read<AuthBloc>().state;
-    if (authState is AuthAuthenticated) {
-      final weekStart = _getWeekStart(AppTimeZone.now());
-      context
-          .read<StatsBloc>()
-          .add(StatsLoadRequested(authState.user.uid, weekStart: weekStart));
-    }
-  }
-
-  DateTime _getWeekStart(DateTime date) {
-    final weekday = date.weekday;
-    return AppTimeZone.dayStart(date).subtract(Duration(days: weekday - 1));
   }
 
   void _showDaySummary(List<Task> allTasks) {
@@ -288,9 +330,15 @@ class _DashboardScreenState extends State<DashboardScreen> {
                         freeTimeLabel: stats.freeTimeLabel,
                         userId: userId,
                         onChangeDate: (date) {
+                          if (DateUtils.isSameDay(_selectedDate, date)) return;
                           setState(() => _selectedDate = date);
-                          _loadTasksForSelectedDate();
-                          _loadGoogleEvents();
+                          _dateLoadDebounce?.cancel();
+                          _dateLoadDebounce = Timer(
+                            const Duration(milliseconds: 150),
+                            () {
+                              if (mounted) _loadTasksForSelectedDate();
+                            },
+                          );
                         },
                       ),
                     ),
