@@ -65,7 +65,7 @@ class SyncService {
   Future<void> syncUser(String userId) {
     return _pendingSync.putIfAbsent(userId, () {
       return _serializeRemoteOperation(() => _syncUser(userId))
-          .whenComplete(() => _pendingSync.remove(userId));
+          .whenComplete(() { _pendingSync.remove(userId); });
     });
   }
 
@@ -171,7 +171,7 @@ class SyncService {
     return _pendingCache.putIfAbsent(userId, () {
       return _serializeRemoteOperation(() async {
         if (await _calendar.isConnected) await _refreshGoogleCache(userId);
-      }).whenComplete(() => _pendingCache.remove(userId));
+      }).whenComplete(() { _pendingCache.remove(userId); });
     });
   }
 
