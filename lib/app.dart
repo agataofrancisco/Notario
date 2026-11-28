@@ -168,26 +168,7 @@ class NotarioApp extends StatelessWidget {
               }
 
               if (state is AuthAuthenticated) {
-                // Inicializar notificações semanais quando usuário estiver autenticado
-                WidgetsBinding.instance.addPostFrameCallback((_) async {
-                  final weeklyService =
-                      context.read<WeeklyNotificationService>();
-                  await weeklyService.initialize(state.user.uid);
-                  await weeklyService
-                      .checkAndSendMissedNotifications(state.user.uid);
-
-                  if (!context.mounted) return;
-                  final sync = context.read<SyncService>();
-                  // Offline startup is immediate: restore notifications from
-                  // SQLite before attempting any network operation.
-                  await sync.restoreLocalNotifications(state.user.uid);
-                  if (!context.mounted) return;
-                  await sync.refreshGoogleCache(state.user.uid);
-                  if (!context.mounted) return;
-                  sync.startPeriodicSync(state.user.uid);
-                });
-
-                return const DashboardScreen();
+                return DashboardScreen(key: ValueKey(state.user.uid));
               }
 
               return const LoginScreen();

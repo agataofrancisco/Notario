@@ -204,6 +204,59 @@ void main() {
     );
   }
 
+  test('remote acknowledgement preserves a newer local edit', () async {
+    await repository.create(makeTask(id: 'concurrent-edit'));
+    final snapshot = (await repository.getById('concurrent-edit'))!;
+    // Set a distinct persisted timestamp deterministically.
+    await database.update('tasks', {
+      'titulo': 'New local title',
+      'atualizado_em': snapshot.atualizadoEm
+          .add(const Duration(seconds: 1)).toUtc().toIso8601String(),
+    }, where: 'id = ?', whereArgs: [snapshot.id]);
+
+    await repository.acknowledgeSync(
+      snapshot,
+      snapshot.copyWith(
+          googleEventId: 'remote-id', googleCalendarSynced: true),
+      fullySynced: true,
+    );
+    final saved = (await repository.getById(snapshot.id))!;
+    expect(saved.titulo, 'New local title');
+    expect(saved.googleEventId, 'remote-id');
+    expect(saved.syncStatus, SyncStatus.pending);
+  });
+
+  test('concurrent sync requests share one job and release it on completion',
+      () async {
+    SharedPreferences.setMockInitialValues({});
+    final preferences = await SharedPreferences.getInstance();
+    final auth = AuthService(auth: _FakeFirebaseAuth());
+    final calendar = _FakeCalendarService(
+      authService: auth,
+      preferences: preferences,
+    );
+    final sync = SyncService(
+      localRepository: repository,
+      firestoreRepository:
+          TaskFirestoreRepository(firestore: _FakeFirebaseFirestore()),
+      calendarService: calendar,
+      notificationService: NotificationService(),
+      progressBackupService: ProgressBackupService(
+        repository: ProgressRepository(databaseHelper: databaseHelper),
+        authService: auth,
+      ),
+    );
+    await repository.create(makeTask(id: 'first'));
+    final first = sync.syncUser('user-1');
+    final duplicate = sync.syncUser('user-1');
+    expect(identical(first, duplicate), isTrue);
+    await first.timeout(const Duration(seconds: 5));
+    expect(calendar.createCalls, 1);
+    await repository.create(makeTask(id: 'second'));
+    await sync.syncUser('user-1').timeout(const Duration(seconds: 5));
+    expect(calendar.createCalls, 2);
+  });
+
   test('imported Google rows are upserted once by source ID', () async {
     final event = makeTask(
       id: 'generated-1',
