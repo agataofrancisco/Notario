@@ -134,6 +134,18 @@ class ExecutionBloc extends Bloc<ExecutionEvent, ExecutionState> {
   static bool isFocusOpen(String taskId) =>
       _open.any((bloc) => bloc._focusedTaskId == taskId);
 
+  /// Sends [event] to the open focus screen of this task. Returns false when
+  /// there is none.
+  static bool dispatchTo(String taskId, ExecutionEvent event) {
+    for (final bloc in _open) {
+      if (bloc._focusedTaskId == taskId) {
+        bloc.add(event);
+        return true;
+      }
+    }
+    return false;
+  }
+
   ExecutionBloc({
     required TaskRepository repository,
     required NotificationService notificationService,
@@ -177,6 +189,10 @@ class ExecutionBloc extends Bloc<ExecutionEvent, ExecutionState> {
       if (wasRunning) {
         await _notificationService.cancelTimerNotifications(task.id);
       }
+      final focused = _focusedTaskId;
+      if (focused != null) {
+        await _notificationService.cancelFocusNotification(focused);
+      }
     }
   }
 
@@ -206,7 +222,7 @@ class ExecutionBloc extends Bloc<ExecutionEvent, ExecutionState> {
     emit(ExecutionRunning(
         task: event.task, elapsedSeconds: _baseElapsedSeconds));
     _startTicker();
-    await _scheduleTimerNotifications(event.task);
+    await _announceRunning(event.task);
   }
 
   /// The screen can close while a session is still being opened in storage.
@@ -217,15 +233,28 @@ class ExecutionBloc extends Bloc<ExecutionEvent, ExecutionState> {
     return true;
   }
 
-  /// Announces the end of the time still left, counted from now.
-  Future<void> _scheduleTimerNotifications(Task task) async {
+  /// Shows the timer in the notification bar and announces the end of the
+  /// time still left, counted from now.
+  Future<void> _announceRunning(Task task) async {
+    await _notificationService.showFocusRunning(task,
+        elapsedSeconds: _currentElapsed());
     await _notificationService.scheduleTimerNotifications(
       taskId: task.id,
       title: task.titulo,
       endTime: AppTimeZone.now().add(
           Duration(seconds: task.duracaoMinutos * 60 - _currentElapsed())),
     );
-    if (_closing) await _notificationService.cancelTimerNotifications(task.id);
+    if (_closing) {
+      await _notificationService.cancelTimerNotifications(task.id);
+      await _notificationService.cancelFocusNotification(task.id);
+    }
+  }
+
+  Future<void> _announcePaused(Task task, int elapsedSeconds) async {
+    await _notificationService.cancelTimerNotifications(task.id);
+    await _notificationService.showFocusPaused(task,
+        elapsedSeconds: elapsedSeconds);
+    if (_closing) await _notificationService.cancelFocusNotification(task.id);
   }
 
   Future<void> _onPaused(
@@ -236,7 +265,7 @@ class ExecutionBloc extends Bloc<ExecutionEvent, ExecutionState> {
       _baseElapsedSeconds = elapsed;
       _runningSinceUtc = null;
       await _repository.pauseFocusSession(state.task!.id, elapsed);
-      await _notificationService.cancelTimerNotifications(state.task!.id);
+      await _announcePaused(state.task!, elapsed);
       emit(ExecutionPausedState(task: state.task!, elapsedSeconds: elapsed));
     }
   }
@@ -273,7 +302,7 @@ class ExecutionBloc extends Bloc<ExecutionEvent, ExecutionState> {
       if (await _stoppedByClosing(task.id)) return;
       emit(ExecutionRunning(task: task, elapsedSeconds: _baseElapsedSeconds));
       _startTicker();
-      await _scheduleTimerNotifications(task);
+      await _announceRunning(task);
     }
   }
 
@@ -285,6 +314,9 @@ class ExecutionBloc extends Bloc<ExecutionEvent, ExecutionState> {
       final elapsed = _currentElapsed();
       await _repository.pauseFocusSession(task.id, elapsed);
       await _notificationService.cancelTimerNotifications(task.id);
+    }
+    if (task != null) {
+      await _notificationService.cancelFocusNotification(task.id);
     }
     _runningSinceUtc = null;
     emit(const ExecutionInitial());
@@ -308,7 +340,7 @@ class ExecutionBloc extends Bloc<ExecutionEvent, ExecutionState> {
     final task = state.task;
     if (task != null) {
       await _repository.rescheduleTask(task.id, event.newDate);
-      await _notificationService.cancelTimerNotifications(task.id);
+      await _notificationService.cancelNotification(task.id);
       await _notificationService.scheduleTaskNotifications(task.copyWith(
         dataInicio: event.newDate,
         estado: EstadoTarefa.pendente,
@@ -353,7 +385,7 @@ class ExecutionBloc extends Bloc<ExecutionEvent, ExecutionState> {
       await _repository.pauseFocusSession(task.id, elapsed);
       await _repository.completeTask(task.id, totalMinutes);
     } catch (_) {
-      await _notificationService.cancelTimerNotifications(task.id);
+      await _announcePaused(task, elapsed);
       emit(ExecutionCompletionFailure(task: task, elapsedSeconds: elapsed));
       return;
     }

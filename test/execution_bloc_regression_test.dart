@@ -223,11 +223,12 @@ void main() {
     repository.elapsed = 30 * 60 - 1;
     await startFocus();
     expect(channel.payloads, ['timer_end:task']);
-    for (var i = 0; i < 100 && channel.shown.isEmpty; i++) {
+    for (var i = 0; i < 100 && channel.shown.length < 2; i++) {
       await Future<void>.delayed(const Duration(milliseconds: 100));
     }
     expect(channel.scheduled, isEmpty);
-    expect(channel.shown, hasLength(1));
+    expect(channel.focusTimer, isNotNull);
+    expect(channel.shown, hasLength(2));
   });
 
   test('closing while the session starts leaves nothing running', () async {

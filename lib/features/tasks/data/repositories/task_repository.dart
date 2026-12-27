@@ -412,19 +412,25 @@ class TaskRepository {
     return maps.map(Task.fromMap).toList();
   }
 
-  // Iniciar tarefa
+  /// Starts a task that is still open. A finished one is refused: a screen
+  /// with an old copy of the task must not undo its completion.
   Future<void> startTask(String id) async {
     final db = await _dbHelper.database;
-    await db.update(
+    final changed = await db.update(
       'tasks',
       {
         'estado': EstadoTarefa.emExecucao.toJson(),
         'atualizado_em': AppTimeZone.now().toUtc().toIso8601String(),
         'sync_status': SyncStatus.pending.toJson(),
       },
-      where: 'id = ?',
-      whereArgs: [id],
+      where: 'id = ? AND estado IN (?, ?)',
+      whereArgs: [
+        id,
+        EstadoTarefa.pendente.toJson(),
+        EstadoTarefa.emExecucao.toJson(),
+      ],
     );
+    if (changed == 0) throw StateError('A tarefa já não está activa.');
   }
 
   /// Start or recover a focus timer. The persisted UTC anchor lets elapsed
@@ -479,6 +485,32 @@ class TaskRepository {
           'updated_at_utc': now.toIso8601String(),
         },
         conflictAlgorithm: ConflictAlgorithm.replace);
+  }
+
+  /// Focus sessions still counting, with the time elapsed so far. Pass a user
+  /// to leave out everyone else's.
+  Future<List<({Task task, int elapsedSeconds})>> getRunningFocus(
+      [String? userId]) async {
+    final db = await _dbHelper.database;
+    final rows = await db.query('focus_sessions',
+        columns: ['task_id'], where: 'running_since_utc IS NOT NULL');
+    final running = <({Task task, int elapsedSeconds})>[];
+    for (final row in rows) {
+      final task = await getById(row['task_id']! as String);
+      if (task == null || (userId != null && task.userId != userId)) continue;
+      running.add((
+        task: task,
+        elapsedSeconds: await startFocusSession(task.id),
+      ));
+    }
+    return running;
+  }
+
+  /// Stops every focus session that is still counting, keeping its time.
+  Future<void> pauseRunningFocus() async {
+    for (final focus in await getRunningFocus()) {
+      await pauseFocusSession(focus.task.id, focus.elapsedSeconds);
+    }
   }
 
   Future<void> clearFocusSession(String taskId) async {

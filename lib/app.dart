@@ -111,6 +111,7 @@ class NotarioApp extends StatelessWidget {
             create: (context) => AuthBloc(
               authService: context.read<AuthService>(),
               prefs: prefs,
+              taskRepository: context.read<TaskRepository>(),
             )..add(AuthCheckRequested()),
           ),
           BlocProvider<TaskBloc>(

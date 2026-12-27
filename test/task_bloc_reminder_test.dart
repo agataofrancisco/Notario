@@ -114,6 +114,7 @@ void main() {
         File('android/app/src/main/AndroidManifest.xml').readAsStringSync();
     expect(manifest, contains('.ScheduledNotificationReceiver"'));
     expect(manifest, contains('.ScheduledNotificationBootReceiver"'));
+    expect(manifest, contains('.ActionBroadcastReceiver"'));
     expect(manifest, contains('android.intent.action.BOOT_COMPLETED'));
     expect(manifest, contains('RECEIVE_BOOT_COMPLETED'));
   });

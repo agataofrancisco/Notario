@@ -98,6 +98,13 @@ class FakeNotificationChannel {
     return null;
   }
 
+  /// The focus timer currently in the notification bar, if any.
+  Map<Object?, Object?>? get focusTimer {
+    final matches = shown.values.where((n) =>
+        (n['platformSpecifics']! as Map)['channelId'] == 'focus_timer');
+    return matches.isEmpty ? null : matches.single;
+  }
+
   List<String> get payloads =>
       scheduled.values.map((n) => n['payload']! as String).toList()..sort();
 

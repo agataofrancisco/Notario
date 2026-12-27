@@ -33,6 +33,18 @@ class ExecutionScreen extends StatelessWidget {
 class _ExecutionView extends StatelessWidget {
   const _ExecutionView();
 
+  /// Closes this screen and no other: the focus can end from the notification
+  /// bar while something else is open on top.
+  void _leave(BuildContext context) {
+    final navigator = Navigator.of(context);
+    final route = ModalRoute.of(context);
+    if (route == null || route.isCurrent) {
+      navigator.pop();
+    } else {
+      navigator.removeRoute(route);
+    }
+  }
+
   String _formatTime(int totalSeconds) {
     final minutes = totalSeconds ~/ 60;
     final seconds = totalSeconds % 60;
@@ -50,7 +62,7 @@ class _ExecutionView extends StatelessWidget {
           ScaffoldMessenger.of(context).showSnackBar(
             const SnackBar(content: Text('Tarefa concluída! Parabéns! 🚀')),
           );
-          Navigator.of(context).pop();
+          _leave(context);
         } else if (state is ExecutionCompletionFailure) {
           ScaffoldMessenger.of(context).showSnackBar(
             const SnackBar(
@@ -69,9 +81,7 @@ class _ExecutionView extends StatelessWidget {
           // Mas ao entrar na tela, adicionamos Started.
           // Se o evento Started é processado rapido, sai do Initial.
           // Vamos verificar se o navigator pode dar pop.
-          if (Navigator.canPop(context)) {
-            Navigator.of(context).pop();
-          }
+          if (Navigator.canPop(context)) _leave(context);
         }
       },
       child: Scaffold(

@@ -32,6 +32,11 @@ class _Firestore implements FirebaseFirestore {
 
 class _Tasks extends TaskRepository {
   final pending = <Task>[];
+  final running = <({Task task, int elapsedSeconds})>[];
+  @override
+  Future<List<({Task task, int elapsedSeconds})>> getRunningFocus(
+          [String? userId]) async =>
+      running;
   @override
   Future<void> rollUnscheduledGoogleTasksToToday(String userId) async {}
   @override
@@ -246,5 +251,11 @@ void main() {
     tasks.pending.addAll([at('near', 2), at('far1', 90), at('far2', 95)]);
     await sync.restoreLocalNotifications('user-1');
     expect(channel.payloads, ['task:near', 'task_start:near']);
+  });
+
+  test('a focus session still counting gets its timer back', () async {
+    tasks.running.add((task: task(), elapsedSeconds: 60));
+    await sync.restoreLocalNotifications('user-1');
+    expect(channel.focusTimer!['payload'], 'execution:t1');
   });
 }

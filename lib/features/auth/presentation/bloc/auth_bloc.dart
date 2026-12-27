@@ -1,20 +1,25 @@
 import 'package:firebase_auth/firebase_auth.dart';
+import 'package:flutter/foundation.dart';
 import 'package:flutter_bloc/flutter_bloc.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import '../../../../core/services/notification_service.dart';
 import '../../../../core/services/auth_service.dart';
 import '../../../../core/services/google_calendar_service.dart';
+import '../../../tasks/data/repositories/task_repository.dart';
 import './auth_event.dart';
 import './auth_state.dart';
 
 class AuthBloc extends Bloc<AuthEvent, AuthState> {
   final AuthService _authService;
   final SharedPreferences _prefs;
+  final TaskRepository _tasks;
 
   AuthBloc({
     required AuthService authService,
     required SharedPreferences prefs,
-  })  : _authService = authService,
+    TaskRepository? taskRepository,
+  })  : _tasks = taskRepository ?? TaskRepository(),
+        _authService = authService,
         _prefs = prefs,
         super(AuthInitial()) {
     on<AuthCheckRequested>(_onCheckRequested);
@@ -171,6 +176,12 @@ class AuthBloc extends Bloc<AuthEvent, AuthState> {
       // The next person on this phone must not see these reminders. They are
       // restored from the device when this person signs in again.
       await NotificationService().cancelAllNotifications();
+      // A focus session must not keep counting with nobody signed in.
+      try {
+        await _tasks.pauseRunningFocus();
+      } catch (error) {
+        if (kDebugMode) debugPrint('Focus pause skipped: $error');
+      }
       await _prefs.remove(GoogleCalendarService.connectionPreferenceKey);
       await _prefs.clear();
       emit(AuthUnauthenticated());

@@ -13,6 +13,7 @@ import '../../../tasks/presentation/widgets/day_summary_dialog.dart';
 import '../../../../core/services/weekly_notification_service.dart';
 import '../../../notes/presentation/screens/note_list_screen.dart';
 import '../../../notes/presentation/screens/note_form_screen.dart';
+import '../../../../focus_notification_actions.dart';
 import '../widgets/dashboard_hero.dart';
 import '../widgets/empty_state.dart';
 import '../../../../core/services/sync_service.dart';
@@ -45,6 +46,7 @@ class _DashboardScreenState extends State<DashboardScreen> {
     _syncService = context.read<SyncService>();
     _weeklyService = context.read<WeeklyNotificationService>();
     _loadTasksForSelectedDate();
+    storedFocusChanges.addListener(_loadTasksForSelectedDate);
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (mounted) unawaited(_initializeSession());
     });
@@ -52,6 +54,7 @@ class _DashboardScreenState extends State<DashboardScreen> {
 
   @override
   void dispose() {
+    storedFocusChanges.removeListener(_loadTasksForSelectedDate);
     _dateLoadDebounce?.cancel();
     _syncService.stopPeriodicSync();
     _weeklyService.stop();

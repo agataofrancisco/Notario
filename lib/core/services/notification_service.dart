@@ -33,6 +33,14 @@ enum ReminderOutcome {
       warning == null ? message : '$message $warning';
 }
 
+/// Buttons of the focus timer notification.
+const focusPauseAction = 'focus_pause';
+const focusResumeAction = 'focus_resume';
+const focusCompleteAction = 'focus_complete';
+
+/// Payload of notifications that belong to a focus session.
+const focusPayloadPrefix = 'execution:';
+
 /// Serviço de notificações locais
 class NotificationService {
   static final NotificationService _instance = NotificationService._internal();
@@ -62,7 +70,13 @@ class NotificationService {
   }
 
   /// Inicializar serviço de notificações
-  Future<void> initialize() async {
+  ///
+  /// [onBackgroundAction] receives notification buttons. With [background]
+  /// there is no screen, so permissions and launch details are skipped.
+  Future<void> initialize({
+    DidReceiveBackgroundNotificationResponseCallback? onBackgroundAction,
+    bool background = false,
+  }) async {
     if (_initialized) return;
 
     // Inicializar timezone
@@ -87,7 +101,12 @@ class NotificationService {
     await _notifications.initialize(
       initSettings,
       onDidReceiveNotificationResponse: _onNotificationTapped,
+      onDidReceiveBackgroundNotificationResponse: onBackgroundAction,
     );
+    if (background) {
+      _initialized = true;
+      return;
+    }
 
     // Solicitar permissões no Android 13+ (API 33+)
     await _requestPermissions();
@@ -380,13 +399,99 @@ class NotificationService {
           "O tempo para '${task.titulo}' acabou. Deseja concluir ou continuar?",
           _highPriorityDetails('immediate', 'Notificações Imediatas',
               'Notificações instantâneas'),
-          payload: 'execution:${task.id}',
+          payload: '$focusPayloadPrefix${task.id}',
         );
       });
 
+  /// Shows the focus timer counting down in the notification bar. Android
+  /// itself does the counting, so nothing has to run in the app.
+  Future<void> showFocusRunning(Task task, {required int elapsedSeconds}) {
+    final end = AppTimeZone.now()
+        .add(Duration(seconds: task.duracaoMinutos * 60 - elapsedSeconds));
+    final hour = end.hour.toString().padLeft(2, '0');
+    final minute = end.minute.toString().padLeft(2, '0');
+    return _showFocus(
+      task,
+      body: 'Modo foco · termina às $hour:$minute',
+      countDownTo: end,
+      actions: const [
+        AndroidNotificationAction(focusPauseAction, 'Pausar',
+            cancelNotification: false),
+        _completeFocusButton,
+      ],
+    );
+  }
+
+  /// Shows the same notification standing still.
+  Future<void> showFocusPaused(Task task, {required int elapsedSeconds}) {
+    final remaining = task.duracaoMinutos * 60 - elapsedSeconds;
+    final time = _minutesAndSeconds(remaining.abs());
+    return _showFocus(
+      task,
+      body: remaining >= 0
+          ? 'Em pausa · faltam $time'
+          : 'Em pausa · tempo extra $time',
+      actions: const [
+        AndroidNotificationAction(focusResumeAction, 'Retomar',
+            cancelNotification: false),
+        _completeFocusButton,
+      ],
+    );
+  }
+
+  static const _completeFocusButton = AndroidNotificationAction(
+      focusCompleteAction, 'Concluir',
+      cancelNotification: false);
+
+  static String _minutesAndSeconds(int seconds) =>
+      '${(seconds ~/ 60).toString().padLeft(2, '0')}:'
+      '${(seconds % 60).toString().padLeft(2, '0')}';
+
+  Future<void> _showFocus(
+    Task task, {
+    required String body,
+    required List<AndroidNotificationAction> actions,
+    DateTime? countDownTo,
+  }) =>
+      _guarded('focus timer of ${task.id}', () async {
+        // Only Android has a counting notification with buttons.
+        if (defaultTargetPlatform != TargetPlatform.android) return;
+        if (!_initialized) await initialize();
+        await _notifications.show(
+          _stableId('focus:${task.id}'),
+          task.titulo,
+          body,
+          NotificationDetails(
+            android: AndroidNotificationDetails(
+              'focus_timer',
+              'Temporizador do modo foco',
+              channelDescription: 'Tempo restante enquanto o modo foco corre',
+              importance: Importance.low,
+              priority: Priority.low,
+              playSound: false,
+              enableVibration: false,
+              onlyAlertOnce: true,
+              ongoing: true,
+              autoCancel: false,
+              category: AndroidNotificationCategory.stopwatch,
+              showWhen: countDownTo != null,
+              when: countDownTo?.millisecondsSinceEpoch,
+              usesChronometer: countDownTo != null,
+              chronometerCountDown: countDownTo != null,
+              icon: '@mipmap/ic_launcher',
+              actions: actions,
+            ),
+          ),
+          payload: '$focusPayloadPrefix${task.id}',
+        );
+      });
+
+  Future<void> cancelFocusNotification(String taskId) =>
+      _cancelKeys(['focus'], taskId);
+
   /// Cancels every notification of a task.
   Future<void> cancelNotification(String taskId) =>
-      _cancelKeys(['reminder', 'start', 'end', 'warning'], taskId);
+      _cancelKeys(['reminder', 'start', 'end', 'warning', 'focus'], taskId);
 
   /// Cancels only the focus timer notifications of a task.
   Future<void> cancelTimerNotifications(String taskId) =>

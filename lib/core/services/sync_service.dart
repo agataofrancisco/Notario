@@ -173,6 +173,10 @@ class SyncService {
     for (final task in tasks.reversed) {
       await _notifications.scheduleTaskNotifications(task);
     }
+    for (final focus in await _local.getRunningFocus(userId)) {
+      await _notifications.showFocusRunning(focus.task,
+          elapsedSeconds: focus.elapsedSeconds);
+    }
     for (final note in await _notes.getFutureReminders(userId)) {
       await _notifications.scheduleNoteReminder(
         noteId: note.id,

@@ -598,4 +598,27 @@ void main() {
     expect(completed?.tempoRealMinutos, 25);
     expect(await database.query('progress_events'), hasLength(1));
   });
+
+  test('a finished task cannot be started again from an old copy', () async {
+    await repository.create(makeTask(id: 'finished'));
+    await repository.startTask('finished');
+    await repository.completeTask('finished', 10);
+    await expectLater(repository.startTask('finished'), throwsStateError);
+    expect((await repository.getById('finished'))!.isConcluida, isTrue);
+  });
+
+  test('running focus sessions can be listed and paused', () async {
+    await repository.create(makeTask(id: 'running'));
+    await repository.create(makeTask(id: 'paused'));
+    await repository.startFocusSession('running');
+    await repository.pauseFocusSession('paused', 90);
+
+    final running = await repository.getRunningFocus('user-1');
+    expect(running.single.task.id, 'running');
+    expect(await repository.getRunningFocus('someone-else'), isEmpty);
+
+    await repository.pauseRunningFocus();
+    expect(await repository.getRunningFocus(), isEmpty);
+    expect(await repository.startFocusSession('paused'), 90);
+  });
 }

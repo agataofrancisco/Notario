@@ -7,6 +7,7 @@ import 'core/di/injection.dart';
 import 'core/services/notification_service.dart';
 import 'core/config/app_timezone.dart';
 import 'app.dart';
+import 'focus_notification_actions.dart';
 
 void main() async {
   WidgetsFlutterBinding.ensureInitialized();
@@ -27,7 +28,9 @@ void main() async {
   await configureDependencies();
 
   // Inicializar Notificações
-  await NotificationService().initialize();
+  await NotificationService()
+      .initialize(onBackgroundAction: onFocusNotificationAction);
+  listenForFocusActions();
 
   runApp(NotarioApp(prefs: prefs));
 }
