@@ -1,3 +1,5 @@
+import 'package:googleapis/tasks/v1.dart' as google_tasks;
+
 import '../config/app_timezone.dart';
 
 /// Maps Google Tasks' date-only due value onto the app's civil calendar.
@@ -18,6 +20,25 @@ class GoogleTaskTimeMapper {
     final date = _civilDate(rawDue);
     if (date == null) return null;
     return AppTimeZone.at(date, 9, 0).toUtc();
+  }
+
+  /// The day a task belongs to: its due date, the day it was completed, or
+  /// today while it is open and undated.
+  static DateTime startOf(google_tasks.Task task) {
+    final planned = plannedStart(task.due);
+    if (planned != null) return planned;
+    final completed = completedAt(task);
+    return unscheduledStart(completed == null
+        ? AppTimeZone.now()
+        : AppTimeZone.inAppZone(completed));
+  }
+
+  /// When the task was completed, or null while it is open.
+  static DateTime? completedAt(google_tasks.Task task) {
+    if (task.status != 'completed') return null;
+    return DateTime.tryParse(task.completed ?? '') ??
+        DateTime.tryParse(task.updated ?? '') ??
+        AppTimeZone.now().toUtc();
   }
 
   static DateTime? deadline(String? rawDue) {

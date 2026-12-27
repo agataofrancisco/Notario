@@ -52,10 +52,10 @@ class _FakeCalendarService extends GoogleCalendarService {
   Future<bool> get isConnected async => connected;
 
   @override
-  Future<List<calendar_api.Event>> getEventsForRange(
+  Future<GoogleEvents> getEventsForRange(
           DateTime startInclusive, DateTime endExclusive,
       {DateTime? updatedSince}) async =>
-      const [];
+      const GoogleEvents([], complete: true);
 
   @override
   Future<List<tasks_api.Task>> getTasksForRange(
@@ -63,8 +63,9 @@ class _FakeCalendarService extends GoogleCalendarService {
       remoteTasks;
 
   @override
-  Future<void> completeGoogleTask(String taskId) async {
-    completedTaskIds.add(taskId);
+  Future<void> setGoogleTaskDone(String taskId,
+      {required bool done, required DateTime changedAt}) async {
+    if (done) completedTaskIds.add(taskId);
   }
 
   @override
@@ -640,12 +641,13 @@ void main() {
         ).copyWith(titulo: title);
 
     final first =
-        await repository.upsertImportedAll([event('a'), event('b')]);
+        (await repository.upsertImportedAll([event('a'), event('b')])).changed;
     expect(first.map((t) => t.googleEventId), ['a', 'b']);
     final kept = await repository.getById(first.first.id);
 
-    final second = await repository
-        .upsertImportedAll([event('a'), event('b', title: 'Nova hora')]);
+    final second = (await repository
+            .upsertImportedAll([event('a'), event('b', title: 'Nova hora')]))
+        .changed;
     expect(second.single.id, first.last.id);
     expect(second.single.titulo, 'Nova hora');
     expect((await repository.getById(first.first.id))!.atualizadoEm,
@@ -666,7 +668,7 @@ void main() {
     final saved = await repository.upsertImported(event);
     await repository.completeTask(saved.id, 15);
     await repository.markAsSynced(saved.id);
-    expect(await repository.upsertImportedAll([event]), isEmpty);
+    expect((await repository.upsertImportedAll([event])).changed, isEmpty);
     expect((await repository.getById(saved.id))!.isConcluida, isTrue);
   });
 

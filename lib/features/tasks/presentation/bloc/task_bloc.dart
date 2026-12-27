@@ -83,6 +83,17 @@ class TaskCompleteRequested extends TaskEvent {
   List<Object?> get props => [taskId, tempoRealMinutos];
 }
 
+/// Ticks a task or event off in the list, or undoes it.
+class TaskDoneChanged extends TaskEvent {
+  final String taskId;
+  final bool done;
+
+  const TaskDoneChanged(this.taskId, {required this.done});
+
+  @override
+  List<Object?> get props => [taskId, done];
+}
+
 class TaskSkipRequested extends TaskEvent {
   final String taskId;
 
@@ -284,6 +295,9 @@ class TaskBloc extends Bloc<TaskEvent, TaskState> {
     if (event is TaskCompleteRequested) {
       return _onCompleteRequested(event, emit);
     }
+    if (event is TaskDoneChanged) {
+      return _onDoneChanged(event, emit);
+    }
     if (event is TaskSkipRequested) {
       return _onSkipRequested(event, emit);
     }
@@ -404,6 +418,27 @@ class TaskBloc extends Bloc<TaskEvent, TaskState> {
       emit(const TaskOperationSuccess('Tarefa concluída!'));
     } catch (e) {
       emit(TaskError('Erro ao concluir tarefa: ${e.toString()}'));
+    }
+  }
+
+  Future<void> _onDoneChanged(
+    TaskDoneChanged event,
+    Emitter<TaskState> emit,
+  ) async {
+    try {
+      if (event.done) {
+        await _repository.markDone(event.taskId);
+        await _notificationService.cancelNotification(event.taskId);
+        emit(const TaskOperationSuccess('Marcado como feito.'));
+        return;
+      }
+      final reopened = await _repository.reopenTask(event.taskId);
+      if (reopened != null) {
+        await _notificationService.scheduleTaskNotifications(reopened);
+      }
+      emit(const TaskOperationSuccess('Voltou a estar por fazer.'));
+    } catch (e) {
+      emit(TaskError('Erro ao actualizar o estado: ${e.toString()}'));
     }
   }
 

@@ -63,19 +63,12 @@ class _MiniCalendarCardState extends State<MiniCalendarCard> {
           );
       if (!mounted) return;
 
-      final tasksByDay = <String, int>{};
-      for (final task in tasks) {
-        final dataInicio = AppTimeZone.inAppZone(task.dataInicio);
-        final dayKey =
-            '${dataInicio.year}-${dataInicio.month}-${dataInicio.day}';
-        final duracao = task.duracaoMinutos;
-        tasksByDay[dayKey] = (tasksByDay[dayKey] ?? 0) + duracao;
-      }
-
       for (int i = 0; i < 7; i++) {
         final day = _weekStart.add(Duration(days: i));
         final dayKey = '${day.year}-${day.month}-${day.day}';
-        final occupied = tasksByDay[dayKey] ?? 0;
+        final occupied = tasks
+            .where((task) => task.occupies(day))
+            .fold<int>(0, (sum, task) => sum + task.minutesOn(day));
         final ratio = occupied / AppConfig.workMinutesPerDay;
 
         if (ratio >= 0.9) {

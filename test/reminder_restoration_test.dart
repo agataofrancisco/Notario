@@ -38,10 +38,18 @@ class _Tasks extends TaskRepository {
   final imported = <List<Task>>[];
   List<Task> changed = [];
   @override
-  Future<List<Task>> upsertImportedAll(List<Task> tasks) async {
-    imported.add(tasks);
-    return changed;
+  Future<ImportResult> upsertImportedAll(List<Task> tasks) async {
+    if (tasks.isNotEmpty) imported.add(tasks);
+    return ImportResult(changed: changed);
   }
+
+  @override
+  Future<Map<String, String>> findMissingImported(String userId,
+          {required String remoteType,
+          required DateTime from,
+          required DateTime to,
+          required Set<String> present}) async =>
+      {};
 
   final running = <({Task task, int elapsedSeconds})>[];
   @override
@@ -84,14 +92,14 @@ class _Calendar extends GoogleCalendarService {
   bool failing = false;
 
   @override
-  Future<List<calendar_api.Event>> getEventsForRange(
+  Future<GoogleEvents> getEventsForRange(
       DateTime startInclusive, DateTime endExclusive,
       {DateTime? updatedSince}) async {
     ranges.add((startInclusive, endExclusive));
     changesAsked.add(updatedSince);
     await gate?.future;
     if (failing) throw StateError('offline');
-    return events;
+    return GoogleEvents(events, complete: true);
   }
 
   @override
@@ -318,7 +326,7 @@ void main() {
 
     Future<void> lastRefresh(Duration ago) async {
       final prefs = await SharedPreferences.getInstance();
-      await prefs.setInt('google_cache_refreshed_at_v1_user-1',
+      await prefs.setInt('google_cache_refreshed_at_v2_user-1',
           DateTime.now().subtract(ago).millisecondsSinceEpoch);
     }
 
@@ -336,13 +344,14 @@ void main() {
       calendar.changesAsked.clear();
       await lastRefresh(const Duration(hours: 2));
       expect(await sync.refreshGoogleCache('user-1'), isTrue);
-      expect(daysFromToday(calendar.ranges.first.$1), -7);
-      expect(daysFromToday(calendar.ranges.first.$2), 31);
-      // Events moved out of that window are found through their change.
-      expect(daysFromToday(calendar.ranges.last.$2), 366);
-      expect(calendar.changesAsked.first, isNull);
-      expect(DateTime.now().difference(calendar.changesAsked.last!).inMinutes,
+      // Changes first: an event moved out of the days read below would
+      // otherwise look deleted.
+      expect(daysFromToday(calendar.ranges.first.$2), 366);
+      expect(DateTime.now().difference(calendar.changesAsked.first!).inMinutes,
           inInclusiveRange(119, 121));
+      expect(daysFromToday(calendar.ranges.last.$1), -7);
+      expect(daysFromToday(calendar.ranges.last.$2), 31);
+      expect(calendar.changesAsked.last, isNull);
     });
 
     test('reads everything again after a long absence', () async {

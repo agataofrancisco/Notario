@@ -56,6 +56,18 @@ class ProgressRepository {
     });
   }
 
+  /// Forgets a completion that was undone, unless it was already sent.
+  Future<void> withdrawCompletion(String userId, DateTime completedAt) async {
+    final db = await _dbHelper.database;
+    await db.delete('progress_events',
+        where: 'user_id = ? AND completed_at = ? AND sync_status = ?',
+        whereArgs: [
+          userId,
+          completedAt.toUtc().toIso8601String(),
+          'pending',
+        ]);
+  }
+
   Future<List<ProgressEvent>> pending(String userId, {int limit = 100}) async {
     final db = await _dbHelper.database;
     final rows = await db.query('progress_events',

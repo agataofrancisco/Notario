@@ -111,7 +111,8 @@ class _Sync extends SyncService {
   Future<void> restoreLocalNotifications(String userId) async =>
       log.add('restore');
   @override
-  Future<bool> refreshGoogleCache(String userId, {bool force = false}) async {
+  Future<bool> refreshGoogleCache(String userId,
+      {bool force = false, bool now = false}) async {
     log.add('refresh');
     return false;
   }

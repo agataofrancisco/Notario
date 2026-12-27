@@ -1,7 +1,6 @@
 import 'dart:async';
 import 'package:flutter/foundation.dart';
 import 'package:googleapis/calendar/v3.dart' as calendar;
-import 'package:googleapis/tasks/v1.dart' as google_tasks;
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:uuid/uuid.dart';
 import '../../features/notes/data/repositories/note_repository.dart';
@@ -111,9 +110,14 @@ class SyncService {
 
         try {
           final calendarConnected = await _calendar.isConnected;
+          final reopenedAt = synced.isGoogleTask && synced.isPendente
+              ? await _local.reopenedAt(synced.id)
+              : null;
+          final changesTask = synced.isGoogleTask &&
+              synced.googleEventId != null &&
+              (synced.isConcluida || reopenedAt != null);
           if (!calendarConnected &&
-              (synced.remoteType == 'local' ||
-                  (synced.remoteType == 'google_task' && synced.isConcluida))) {
+              (synced.remoteType == 'local' || changesTask)) {
             remoteSynced = false;
           } else if (synced.remoteType == 'local') {
             final event = synced.googleEventId == null
@@ -134,10 +138,13 @@ class SyncService {
               synced = synced.copyWith(
                   googleEventId: event!.id, googleCalendarSynced: true);
             }
-          } else if (synced.remoteType == 'google_task' &&
-              synced.isConcluida &&
-              synced.googleEventId != null) {
-            await _calendar.completeGoogleTask(synced.googleEventId!);
+          } else if (changesTask) {
+            await _calendar.setGoogleTaskDone(
+              synced.googleEventId!,
+              done: synced.isConcluida,
+              changedAt: reopenedAt ?? synced.concluidoEm ?? task.atualizadoEm,
+            );
+            if (reopenedAt != null) await _local.clearReopened(synced.id);
           }
         } catch (error) {
           remoteSynced = false;
@@ -210,9 +217,12 @@ class SyncService {
   final Set<String> _importedDays = {};
 
   /// Refreshes the offline copy of Google, at most every [_refreshInterval].
-  /// With [force], as after connecting an account, everything is read again.
+  /// With [force], as after connecting an account, everything is read again;
+  /// with [now], only the wait between refreshes is ignored.
   /// Returns whether it was refreshed.
-  Future<bool> refreshGoogleCache(String userId, {bool force = false}) async {
+  Future<bool> refreshGoogleCache(String userId,
+      {bool force = false, bool now = false}) async {
+    if (now) await _pendingCache[userId];
     if (force) {
       await _pendingCache[userId];
       _importedDays.clear();
@@ -221,20 +231,20 @@ class SyncService {
       return _serializeRemoteOperation(() async {
         if (!await _calendar.isConnected) return false;
         final preferences = await SharedPreferences.getInstance();
-        final key = 'google_cache_refreshed_at_v1_$userId';
-        final now = DateTime.now();
+        final key = 'google_cache_refreshed_at_v2_$userId';
+        final started = DateTime.now();
         final stored = preferences.getInt(key);
         DateTime? last;
         if (!force && stored != null) {
           last = DateTime.fromMillisecondsSinceEpoch(stored);
-          final age = now.difference(last);
-          if (!age.isNegative && age < _refreshInterval) return false;
+          final age = started.difference(last);
+          if (!now && !age.isNegative && age < _refreshInterval) return false;
           if (age.isNegative || age > _changesLimit) last = null;
         }
         if (!await _refreshGoogleCache(userId, changedSince: last)) {
           return false;
         }
-        await preferences.setInt(key, now.millisecondsSinceEpoch);
+        await preferences.setInt(key, started.millisecondsSinceEpoch);
         return true;
       }).whenComplete(() {
         _pendingCache.remove(userId);
@@ -249,25 +259,46 @@ class SyncService {
         AppTimeZone.dayStartUtc(today.subtract(Duration(days: days)));
     DateTime until(int days) =>
         AppTimeZone.dayEndUtc(today.add(Duration(days: days)));
+    final cacheStart = from(_cacheDaysBack);
+    final cacheEnd = until(_cacheDaysAhead);
+    lastRefreshError = null;
+
+    // Apart, so that a problem with one never hides the other.
+    final eventsRead = await _attempt(() async {
+      if (changedSince == null) {
+        await _importEvents(userId, cacheStart, cacheEnd);
+        return;
+      }
+      // Catches events moved or deleted outside the days read again below.
+      final changes = await _calendar.getEventsForRange(cacheStart, cacheEnd,
+          updatedSince: changedSince);
+      if (changes.events.any((event) => event.status == 'cancelled')) {
+        // The same event can live in another calendar, so only reading
+        // everything tells whether it is really gone.
+        await _importEvents(userId, cacheStart, cacheEnd);
+        return;
+      }
+      await _storeEvents(userId, changes.events);
+      await _importEvents(userId, from(_daysBack), until(_daysAhead));
+      if (changes.temporaryFailure != null) throw changes.temporaryFailure!;
+    });
+    // Google Tasks are filtered by day here, so reading fewer days would only
+    // hide tasks.
+    final tasksRead =
+        await _attempt(() => _importTasks(userId, cacheStart, cacheEnd));
+    return eventsRead && tasksRead;
+  }
+
+  /// Why the last background refresh was incomplete, if it was.
+  GoogleCalendarException? lastRefreshError;
+
+  Future<bool> _attempt(Future<void> Function() action) async {
     try {
-      final cacheStart = from(_cacheDaysBack);
-      final cacheEnd = until(_cacheDaysAhead);
-      final events = changedSince == null
-          ? await _calendar.getEventsForRange(cacheStart, cacheEnd)
-          : [
-              ...await _calendar.getEventsForRange(
-                  from(_daysBack), until(_daysAhead)),
-              // Catches events moved out of the window above.
-              ...await _calendar.getEventsForRange(cacheStart, cacheEnd,
-                  updatedSince: changedSince),
-            ];
-      // Google Tasks are always downloaded whole and filtered here, so a
-      // shorter range would only hide tasks without saving anything.
-      final tasks = await _calendar.getTasksForRange(cacheStart, cacheEnd);
-      await _storeImported(userId, events, tasks);
+      await action();
       return true;
     } catch (error) {
-      if (kDebugMode) debugPrint('Google cache refresh skipped: $error');
+      if (error is GoogleCalendarException) lastRefreshError ??= error;
+      if (kDebugMode) debugPrint('Google refresh incomplete: $error');
       return false;
     }
   }
@@ -309,38 +340,58 @@ class SyncService {
   Future<void> _importGoogleDay(String userId, DateTime date) async {
     final start = AppTimeZone.dayStartUtc(date);
     final end = AppTimeZone.dayEndUtc(date);
-    await _storeImported(
-      userId,
-      await _calendar.getEventsForRange(start, end),
-      await _calendar.getTasksForRange(start, end),
-    );
+    Object? failure;
+    for (final read in [_importEvents, _importTasks]) {
+      try {
+        // An item missing from one day may only have moved to another.
+        await read(userId, start, end, removeMissing: false);
+      } catch (error) {
+        failure ??= error;
+      }
+    }
+    if (failure != null) throw failure;
   }
 
-  Future<void> _storeImported(
-    String userId,
-    List<calendar.Event> events,
-    List<google_tasks.Task> remoteTasks,
-  ) async {
+  Future<void> _importEvents(String userId, DateTime start, DateTime end,
+      {bool removeMissing = true}) async {
+    final read = await _calendar.getEventsForRange(start, end);
+    await _storeEvents(userId, read.events);
+    if (read.complete && removeMissing) {
+      final missing = await _local.findMissingImported(
+        userId,
+        remoteType: 'google_calendar',
+        from: start,
+        to: end,
+        present: {for (final event in read.events) event.id ?? ''},
+      );
+      await _local.removeImported(missing.keys);
+      await _forget(missing.keys);
+    }
+    if (read.temporaryFailure != null) throw read.temporaryFailure!;
+  }
+
+  Future<void> _storeEvents(String userId, List<calendar.Event> events) async {
     final now = AppTimeZone.now().toUtc();
     final imported = <Task>[];
     for (final event in events) {
-      if (event.id == null || event.status == 'cancelled') continue;
+      final id = event.id;
+      if (id == null || event.status == 'cancelled') continue;
       final timing = GoogleCalendarEventTiming.fromGoogle(
         timedStart: event.start?.dateTime,
         timedEnd: event.end?.dateTime,
         allDayStart: event.start?.date,
+        allDayEnd: event.end?.date,
       );
       if (timing == null) continue;
       final description = toPlainText(event.description);
       imported.add(Task(
           id: const Uuid().v4(),
           userId: userId,
-          googleEventId: event.id,
+          googleEventId: id,
           titulo: event.summary ?? 'Evento Google',
           descricao: description.isEmpty ? null : description,
           dataInicio: timing.startUtc,
-          dataFim:
-              timing.startUtc.add(Duration(minutes: timing.durationMinutes)),
+          dataFim: timing.endUtc,
           duracaoMinutos: timing.durationMinutes,
           prioridade: Prioridade.media,
           criadoEm: now,
@@ -348,30 +399,72 @@ class SyncService {
           remoteType: 'google_calendar',
           googleCalendarSynced: true));
     }
-    for (final remote in remoteTasks) {
-      if (remote.id == null) continue;
-      final due = GoogleTaskTimeMapper.plannedStart(remote.due) ??
-          GoogleTaskTimeMapper.unscheduledStart(AppTimeZone.now());
-      final description = toPlainText(remote.notes);
-      imported.add(Task(
-          id: const Uuid().v4(),
-          userId: userId,
-          googleEventId: remote.id,
-          titulo: remote.title ?? 'Tarefa Google',
-          descricao: description.isEmpty ? null : description,
-          dataInicio: due,
-          dataFim: due.add(const Duration(
-              minutes: GoogleTaskTimeMapper.defaultDurationMinutes)),
-          duracaoMinutos: GoogleTaskTimeMapper.defaultDurationMinutes,
-          prioridade: Prioridade.media,
-          criadoEm: now,
-          atualizadoEm: now,
-          deadline: GoogleTaskTimeMapper.deadline(remote.due),
-          remoteType: 'google_task',
-          googleCalendarSynced: true));
-    }
-    for (final task in await _local.upsertImportedAll(imported)) {
+    await _store(imported);
+  }
+
+  Future<void> _importTasks(String userId, DateTime start, DateTime end,
+      {bool removeMissing = true}) async {
+    final now = AppTimeZone.now().toUtc();
+    final remoteTasks = await _calendar.getTasksForRange(start, end);
+    const duration =
+        Duration(minutes: GoogleTaskTimeMapper.defaultDurationMinutes);
+    await _store([
+      for (final remote in remoteTasks)
+        if (remote.id != null)
+          Task(
+            id: const Uuid().v4(),
+            userId: userId,
+            googleEventId: remote.id,
+            titulo: remote.title ?? 'Tarefa Google',
+            descricao: toPlainText(remote.notes).isEmpty
+                ? null
+                : toPlainText(remote.notes),
+            dataInicio: GoogleTaskTimeMapper.startOf(remote),
+            dataFim: GoogleTaskTimeMapper.startOf(remote).add(duration),
+            duracaoMinutos: GoogleTaskTimeMapper.defaultDurationMinutes,
+            prioridade: Prioridade.media,
+            estado: GoogleTaskTimeMapper.completedAt(remote) == null
+                ? EstadoTarefa.pendente
+                : EstadoTarefa.concluida,
+            concluidoEm: GoogleTaskTimeMapper.completedAt(remote),
+            criadoEm: now,
+            atualizadoEm: now,
+            deadline: GoogleTaskTimeMapper.deadline(remote.due),
+            remoteType: 'google_task',
+            googleCalendarSynced: true,
+          ),
+    ]);
+    if (!removeMissing) return;
+    final missing = await _local.findMissingImported(
+      userId,
+      remoteType: 'google_task',
+      from: start,
+      to: end,
+      present: {for (final task in remoteTasks) task.id ?? ''},
+    );
+    if (missing.isEmpty) return;
+    // A date changed on either side also makes a task go missing here.
+    final deleted =
+        await _calendar.deletedGoogleTasks(missing.values.toSet());
+    final ids = [
+      for (final entry in missing.entries)
+        if (deleted.contains(entry.value)) entry.key
+    ];
+    await _local.removeImported(ids);
+    await _forget(ids);
+  }
+
+  Future<void> _store(List<Task> imported) async {
+    final result = await _local.upsertImportedAll(imported);
+    await _forget(result.removed);
+    for (final task in result.changed) {
       await _notifications.scheduleTaskNotifications(task);
+    }
+  }
+
+  Future<void> _forget(Iterable<String> removedIds) async {
+    for (final id in removedIds) {
+      await _notifications.cancelNotification(id);
     }
   }
 }

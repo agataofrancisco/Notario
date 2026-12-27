@@ -26,6 +26,19 @@ class GoogleCalendarException implements Exception {
   String toString() => message;
 }
 
+/// Events read from every calendar. [complete] is false when a calendar could
+/// not be read, so nothing can be concluded about what is missing.
+/// [temporaryFailure] tells whether reading again later may help, unlike with
+/// a calendar that is gone or closed to this account.
+class GoogleEvents {
+  final List<calendar.Event> events;
+  final bool complete;
+  final GoogleCalendarException? temporaryFailure;
+
+  const GoogleEvents(this.events,
+      {required this.complete, this.temporaryFailure});
+}
+
 /// Serviço para integração com Google Calendar
 class GoogleCalendarService {
   static const connectionPreferenceKey = 'google_calendar_connected_v1';
@@ -35,7 +48,9 @@ class GoogleCalendarService {
   GoogleCalendarService({
     required AuthService authService,
     required SharedPreferences preferences,
-  })  : _authService = authService,
+    http.Client Function()? createClient,
+  })  : _createClient = createClient ?? http.Client.new,
+        _authService = authService,
         _googleSignIn = authService.googleSignIn,
         _preferences = preferences;
 
@@ -43,7 +58,37 @@ class GoogleCalendarService {
   final GoogleSignIn _googleSignIn;
   final SharedPreferences _preferences;
 
+  final http.Client Function() _createClient;
+
   calendar.CalendarApi? _calendarApi;
+
+  /// Runs a request and, if Google says the authorization expired, renews it
+  /// and tries once more. Access tokens last about an hour.
+  Future<T> _withAuthorization<T>(Future<T> Function() request) async {
+    try {
+      return await request();
+    } on GoogleCalendarException catch (error) {
+      final account = _googleSignIn.currentUser;
+      if (error.failure != GoogleCalendarFailure.reauthorizationRequired ||
+          account == null ||
+          !await isConnected) {
+        rethrow;
+      }
+      _calendarApi = null;
+      await account.clearAuthCache();
+      return request();
+    }
+  }
+
+  GoogleCalendarException _failure(Object error, String message) =>
+      switch (error) {
+        GoogleCalendarException() => error,
+        AccessDeniedException() => _apiException(401, error),
+        calendar.DetailedApiRequestError() =>
+          _apiException(error.status, error),
+        _ => GoogleCalendarException(
+            GoogleCalendarFailure.remote, '$message: $error'),
+      };
 
   GoogleCalendarException _apiException(int? status, Object error) {
     if (status == 401) {
@@ -115,7 +160,7 @@ class GoogleCalendarService {
   /// Inicializar API do Calendar com autenticação
   Future<void> initialize() async {
     final credentials = await _credentialsForCurrentAccount();
-    final client = authenticatedClient(http.Client(), credentials);
+    final client = authenticatedClient(_createClient(), credentials);
     _calendarApi = calendar.CalendarApi(client);
   }
 
@@ -170,37 +215,26 @@ class GoogleCalendarService {
     );
   }
 
-  /// Buscar eventos do dia para validação
-  Future<List<calendar.Event>> getEventsForDay(DateTime date) async {
-    return getEventsForRange(
-      AppTimeZone.dayStartUtc(date),
-      AppTimeZone.dayEndUtc(date),
-    );
-  }
-
-  /// Queries a single UTC interval whose civil boundaries are derived from
-  /// Africa/Luanda. Pagination is mandatory here: a partial first page is not
-  /// an offline cache.
+  /// Reads the events of every calendar within an interval whose boundaries
+  /// are derived from Africa/Luanda.
   ///
-  /// With [updatedSince], only events changed after that moment are returned.
-  Future<List<calendar.Event>> getEventsForRange(
-      DateTime startInclusive, DateTime endExclusive,
-      {DateTime? updatedSince}) async {
-    if (_calendarApi == null) await initialize();
+  /// With [updatedSince], only events changed after that moment are returned,
+  /// including the ones deleted since, with status `cancelled`.
+  Future<GoogleEvents> getEventsForRange(
+          DateTime startInclusive, DateTime endExclusive,
+          {DateTime? updatedSince}) =>
+      _withAuthorization(
+          () => _readEvents(startInclusive, endExclusive, updatedSince));
 
+  Future<GoogleEvents> _readEvents(DateTime startInclusive,
+      DateTime endExclusive, DateTime? updatedSince) async {
     try {
-      final calendars = await _calendarApi!.calendarList
-          .list(showHidden: false, minAccessRole: 'reader')
-          .timeout(_requestTimeout);
-      final calendarIds = (calendars.items ?? [])
-          .where((entry) => entry.id != null && entry.hidden != true)
-          .map((entry) => entry.id!)
-          .toSet();
-      if (calendarIds.isEmpty) calendarIds.add('primary');
-
+      if (_calendarApi == null) await initialize();
       final events = <calendar.Event>[];
-      var readAtLeastOneCalendar = false;
-      var inaccessibleCalendar = false;
+      final calendarIds = await _calendarIds();
+      GoogleCalendarException? firstFailure;
+      GoogleCalendarException? temporaryFailure;
+      var calendarsRead = 0;
       for (final calendarId in calendarIds) {
         try {
           String? pageToken;
@@ -218,182 +252,178 @@ class GoogleCalendarService {
                   pageToken: pageToken,
                 )
                 .timeout(_requestTimeout);
-            readAtLeastOneCalendar = true;
             events.addAll(result.items ?? const []);
             pageToken = result.nextPageToken;
           } while (pageToken != null && pageToken.isNotEmpty);
-        } on calendar.DetailedApiRequestError catch (error) {
-          // A single inaccessible calendar must not hide accessible calendars.
-          if (error.status == 401) throw _apiException(error.status, error);
-          if (error.status == 403) {
-            inaccessibleCalendar = true;
-          } else {
-            throw _apiException(error.status, error);
+          calendarsRead++;
+        } catch (error) {
+          // One calendar with a problem must not hide the others.
+          final failure = _failure(error, 'Erro ao buscar eventos');
+          if (failure.failure ==
+              GoogleCalendarFailure.reauthorizationRequired) {
+            throw failure;
           }
+          firstFailure ??= failure;
+          final status =
+              error is calendar.DetailedApiRequestError ? error.status : null;
+          if (!const [403, 404, 410].contains(status)) {
+            temporaryFailure ??= failure;
+          }
+          if (kDebugMode) debugPrint('Calendar skipped: $error');
         }
       }
-      if (!readAtLeastOneCalendar && inaccessibleCalendar) {
-        throw const GoogleCalendarException(
-          GoogleCalendarFailure.permissionDenied,
-          'Não há acesso aos calendários desta conta Google.',
-        );
-      }
-
-      events.sort((a, b) {
-        final aStart = a.start?.dateTime ??
-            parseGoogleDate(a.start?.date) ??
-            DateTime.fromMillisecondsSinceEpoch(0);
-        final bStart = b.start?.dateTime ??
-            parseGoogleDate(b.start?.date) ??
-            DateTime.fromMillisecondsSinceEpoch(0);
-        return aStart.compareTo(bStart);
-      });
-      return events;
-    } on GoogleCalendarException {
-      rethrow;
-    } on calendar.DetailedApiRequestError catch (error) {
-      throw _apiException(error.status, error);
+      if (calendarsRead == 0 && firstFailure != null) throw firstFailure;
+      return GoogleEvents(events,
+          complete: firstFailure == null, temporaryFailure: temporaryFailure);
     } catch (error) {
-      throw GoogleCalendarException(
-          GoogleCalendarFailure.remote, 'Erro ao buscar eventos: $error');
+      throw _failure(error, 'Erro ao buscar eventos');
     }
   }
 
-  Future<List<google_tasks.Task>> getTasksForDay(DateTime date) async {
-    return getTasksForRange(
-      AppTimeZone.dayStartUtc(date),
-      AppTimeZone.dayEndUtc(date),
-    );
+  Future<Set<String>> _calendarIds() async {
+    final ids = <String>{};
+    String? pageToken;
+    do {
+      final page = await _calendarApi!.calendarList
+          .list(
+              showHidden: false,
+              minAccessRole: 'reader',
+              maxResults: 250,
+              pageToken: pageToken)
+          .timeout(_requestTimeout);
+      for (final entry in page.items ?? const <calendar.CalendarListEntry>[]) {
+        if (entry.id != null && entry.hidden != true) ids.add(entry.id!);
+      }
+      pageToken = page.nextPageToken;
+    } while (pageToken != null && pageToken.isNotEmpty);
+    return ids.isEmpty ? {'primary'} : ids;
   }
 
+  /// Reads the Google Tasks of an interval, done or not. Undated tasks count
+  /// as today's while open and as the day they were completed afterwards.
   Future<List<google_tasks.Task>> getTasksForRange(
-      DateTime startInclusive, DateTime endExclusive) async {
-    if (_calendarApi == null) await initialize();
-    final client = authenticatedClient(
-      http.Client(),
-      await _credentialsForCurrentAccount(),
-    );
-    try {
-      final tasksApi = google_tasks.TasksApi(client);
-      final result = <google_tasks.Task>[];
-      final unscheduledStart =
-          GoogleTaskTimeMapper.unscheduledStart(AppTimeZone.now());
-      String? listPageToken;
-      do {
-        final lists = await tasksApi.tasklists
-            .list(maxResults: 100, pageToken: listPageToken)
-            .timeout(_requestTimeout);
-        for (final list in lists.items ?? const []) {
-          final listId = list.id;
-          if (listId == null) continue;
-          String? taskPageToken;
-          do {
-            // Fetch the raw due value and filter locally. Google Tasks returns
-            // `due` as an RFC3339 string; local filtering avoids losing tasks
-            // when the account/calendar timezone differs from the device.
-            final tasks = await tasksApi.tasks
-                .list(
-                  listId,
-                  showCompleted: false,
-                  showHidden: false,
-                  maxResults: 100,
-                  pageToken: taskPageToken,
-                )
-                .timeout(_requestTimeout);
-            for (final task in tasks.items ?? const []) {
-              final due = GoogleTaskTimeMapper.plannedStart(task.due) ??
-                  unscheduledStart;
-              if (!due.isBefore(startInclusive.toUtc()) &&
-                  due.isBefore(endExclusive.toUtc())) {
-                result.add(task);
-              }
-            }
-            taskPageToken = tasks.nextPageToken;
-          } while (taskPageToken != null && taskPageToken.isNotEmpty);
-        }
-        listPageToken = lists.nextPageToken;
-      } while (listPageToken != null && listPageToken.isNotEmpty);
-      return result;
-    } on GoogleCalendarException {
-      rethrow;
-    } on google_tasks.DetailedApiRequestError catch (error) {
-      throw _apiException(error.status, error);
-    } catch (error) {
-      throw GoogleCalendarException(
-          GoogleCalendarFailure.remote, 'Erro ao buscar Tasks: $error');
-    } finally {
-      client.close();
-    }
-  }
+          DateTime startInclusive, DateTime endExclusive) =>
+      _withTasksApi('Erro ao buscar Tasks', (api) async {
+        final start = startInclusive.toUtc();
+        final end = endExclusive.toUtc();
+        // A due date is a civil day at midnight UTC, whatever the time zone.
+        // Ask for a day more on each side and choose precisely below.
+        const margin = Duration(days: 1);
+        final dueFrom = start.subtract(margin).toIso8601String();
+        final dueTo = end.add(margin).toIso8601String();
+        final found = <String, google_tasks.Task>{};
 
-  /// Mark a Google Task as completed. Google Tasks uses a task-list ID in
-  /// addition to the task ID, so locate the owning list before updating it.
-  Future<void> completeGoogleTask(String taskId) async {
-    await _ensureWriteAccess();
-    final client = authenticatedClient(
-      http.Client(),
-      await _credentialsForCurrentAccount(),
-    );
-    try {
-      final tasksApi = google_tasks.TasksApi(client);
-      String? listPageToken;
-      do {
-        final lists = await tasksApi.tasklists
-            .list(maxResults: 100, pageToken: listPageToken)
-            .timeout(_requestTimeout);
-        for (final list in lists.items ?? const []) {
-          final listId = list.id;
-          if (listId == null) continue;
-          try {
-            final task = await tasksApi.tasks
-                .get(listId, taskId)
-                .timeout(_requestTimeout);
-            if (task.id != taskId) continue;
-            task.status = 'completed';
-            task.completed = DateTime.now().toUtc().toIso8601String();
-            await tasksApi.tasks
-                .update(task, listId, taskId)
-                .timeout(_requestTimeout);
-            return;
-          } on google_tasks.DetailedApiRequestError catch (error) {
-            // The task is not in this list; continue searching.
-            if (error.status != 404) {
-              throw _apiException(error.status, error);
+        Future<void> read(
+            Future<google_tasks.Tasks> Function(String? pageToken) list) async {
+          String? pageToken;
+          do {
+            final page = await list(pageToken).timeout(_requestTimeout);
+            for (final task in page.items ?? const <google_tasks.Task>[]) {
+              final planned = GoogleTaskTimeMapper.startOf(task);
+              if (task.id == null ||
+                  planned.isBefore(start) ||
+                  !planned.isBefore(end)) {
+                continue;
+              }
+              found[task.id!] = task;
+            }
+            pageToken = page.nextPageToken;
+          } while (pageToken != null && pageToken.isNotEmpty);
+        }
+
+        // Asking for everything at once would bring years of finished tasks.
+        await for (final listId in _taskListIds(api)) {
+          await read((page) => api.tasks.list(listId,
+              showCompleted: false, maxResults: 100, pageToken: page));
+          await read((page) => api.tasks.list(listId,
+              showCompleted: true,
+              showHidden: true,
+              dueMin: dueFrom,
+              dueMax: dueTo,
+              maxResults: 100,
+              pageToken: page));
+          await read((page) => api.tasks.list(listId,
+              showCompleted: true,
+              showHidden: true,
+              completedMin: start.toIso8601String(),
+              completedMax: end.toIso8601String(),
+              maxResults: 100,
+              pageToken: page));
+        }
+        return found.values.toList();
+      });
+
+  /// Which of these tasks no longer exist in any list.
+  Future<Set<String>> deletedGoogleTasks(Set<String> ids) =>
+      _withTasksApi('Erro ao confirmar as tarefas Google', (api) async {
+        final missing = {...ids};
+        await for (final listId in _taskListIds(api)) {
+          for (final id in missing.toList()) {
+            try {
+              final task =
+                  await api.tasks.get(listId, id).timeout(_requestTimeout);
+              if (task.deleted != true) missing.remove(id);
+            } on google_tasks.DetailedApiRequestError catch (error) {
+              if (error.status != 404) rethrow;
             }
           }
         }
-        listPageToken = lists.nextPageToken;
-      } while (listPageToken != null && listPageToken.isNotEmpty);
-      throw const GoogleCalendarException(
-          GoogleCalendarFailure.remote, 'Tarefa Google não encontrada.');
-    } on GoogleCalendarException {
-      rethrow;
-    } on google_tasks.DetailedApiRequestError catch (error) {
-      throw _apiException(error.status, error);
-    } catch (error) {
-      throw GoogleCalendarException(GoogleCalendarFailure.remote,
-          'Erro ao concluir tarefa Google: $error');
-    } finally {
-      client.close();
-    }
-  }
+        return missing;
+      });
 
-  /// Calcular minutos ocupados por eventos do Google Calendar
-  Future<int> calculateOccupiedMinutes(DateTime date) async {
-    final events = await getEventsForDay(date);
-    int totalMinutes = 0;
-
-    for (var event in events) {
-      if (event.start?.dateTime != null && event.end?.dateTime != null) {
-        final start = event.start!.dateTime!;
-        final end = event.end!.dateTime!;
-        final duration = end.difference(start).inMinutes;
-        totalMinutes += duration;
+  /// Completes or reopens a Google Task. A task completed in Google after
+  /// [changedAt] is not reopened. A task that no longer exists needs nothing.
+  Future<void> setGoogleTaskDone(String taskId,
+      {required bool done, required DateTime changedAt}) async {
+    await _ensureWriteAccess();
+    await _withTasksApi('Erro ao actualizar a tarefa Google', (api) async {
+      await for (final listId in _taskListIds(api)) {
+        final google_tasks.Task task;
+        try {
+          task = await api.tasks.get(listId, taskId).timeout(_requestTimeout);
+        } on google_tasks.DetailedApiRequestError catch (error) {
+          if (error.status == 404) continue; // It is in another list.
+          rethrow;
+        }
+        final isDone = task.status == 'completed';
+        if (isDone == done) return;
+        final completed = DateTime.tryParse(task.completed ?? '');
+        if (!done && completed != null && completed.isAfter(changedAt)) return;
+        task
+          ..status = done ? 'completed' : 'needsAction'
+          ..completed = done ? changedAt.toUtc().toIso8601String() : null;
+        await api.tasks.update(task, listId, taskId).timeout(_requestTimeout);
+        return;
       }
-    }
-
-    return totalMinutes;
+    });
   }
+
+  Stream<String> _taskListIds(google_tasks.TasksApi api) async* {
+    String? pageToken;
+    do {
+      final page = await api.tasklists
+          .list(maxResults: 100, pageToken: pageToken)
+          .timeout(_requestTimeout);
+      for (final list in page.items ?? const <google_tasks.TaskList>[]) {
+        if (list.id != null) yield list.id!;
+      }
+      pageToken = page.nextPageToken;
+    } while (pageToken != null && pageToken.isNotEmpty);
+  }
+
+  Future<T> _withTasksApi<T>(
+          String message, Future<T> Function(google_tasks.TasksApi) use) =>
+      _withAuthorization(() async {
+        final client = authenticatedClient(
+            _createClient(), await _credentialsForCurrentAccount());
+        try {
+          return await use(google_tasks.TasksApi(client));
+        } catch (error) {
+          throw _failure(error, message);
+        } finally {
+          client.close();
+        }
+      });
 
   /// The Calendar event for a task: always in Luanda time and with the same
   /// reminder the person chose in the app. Zero means no reminder at all,
@@ -430,6 +460,21 @@ class GoogleCalendarService {
 
   /// Criar evento no Google Calendar a partir de uma tarefa
   Future<calendar.Event?> createEventFromTask({
+    required String title,
+    required String? description,
+    required DateTime startTime,
+    required int durationMinutes,
+    required int reminderMinutes,
+  }) =>
+      _withAuthorization(() => _createEventFromTask(
+            title: title,
+            description: description,
+            startTime: startTime,
+            durationMinutes: durationMinutes,
+            reminderMinutes: reminderMinutes,
+          ));
+
+  Future<calendar.Event?> _createEventFromTask({
     required String title,
     required String? description,
     required DateTime startTime,
@@ -476,14 +521,29 @@ class GoogleCalendarService {
       if (kDebugMode) {
         print('Erro inesperado ao criar evento no Google Calendar: $e');
       }
-      if (e is GoogleCalendarException) rethrow;
-      throw GoogleCalendarException(GoogleCalendarFailure.remote,
-          'Falha ao criar evento no Google Calendar: $e');
+      throw _failure(e, 'Falha ao criar evento no Google Calendar');
     }
   }
 
   /// Atualizar evento existente
   Future<calendar.Event?> updateEvent({
+    required String eventId,
+    required String title,
+    required String? description,
+    required DateTime startTime,
+    required int durationMinutes,
+    required int reminderMinutes,
+  }) =>
+      _withAuthorization(() => _updateEvent(
+            eventId: eventId,
+            title: title,
+            description: description,
+            startTime: startTime,
+            durationMinutes: durationMinutes,
+            reminderMinutes: reminderMinutes,
+          ));
+
+  Future<calendar.Event?> _updateEvent({
     required String eventId,
     required String title,
     required String? description,
@@ -516,9 +576,7 @@ class GoogleCalendarService {
       if (kDebugMode) {
         print('Erro inesperado ao atualizar evento no Google Calendar: $e');
       }
-      if (e is GoogleCalendarException) rethrow;
-      throw GoogleCalendarException(GoogleCalendarFailure.remote,
-          'Falha ao atualizar evento no Google Calendar: $e');
+      throw _failure(e, 'Falha ao atualizar evento no Google Calendar');
     }
   }
 
@@ -542,7 +600,10 @@ class GoogleCalendarService {
   }
 
   /// Deletar evento
-  Future<void> deleteEvent(String eventId) async {
+  Future<void> deleteEvent(String eventId) =>
+      _withAuthorization(() => _deleteEvent(eventId));
+
+  Future<void> _deleteEvent(String eventId) async {
     await _ensureWriteAccess();
     if (_calendarApi == null) await initialize();
 
@@ -557,9 +618,7 @@ class GoogleCalendarService {
         if (e.status == 404) return;
         throw _apiException(e.status, e);
       }
-      if (e is GoogleCalendarException) rethrow;
-      throw GoogleCalendarException(
-          GoogleCalendarFailure.remote, 'Erro ao deletar evento: $e');
+      throw _failure(e, 'Erro ao deletar evento');
     }
   }
 

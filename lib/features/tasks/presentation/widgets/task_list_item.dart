@@ -1,7 +1,9 @@
 import 'package:flutter/material.dart';
+import 'package:flutter_bloc/flutter_bloc.dart';
 import 'package:intl/intl.dart';
 import '../../domain/entities/task.dart';
 import '../../domain/services/task_deadline_service.dart';
+import '../bloc/task_bloc.dart';
 import '../screens/task_form_screen.dart';
 import '../screens/execution_screen.dart';
 import '../../../../core/config/app_timezone.dart';
@@ -10,12 +12,16 @@ import '../../../../shared/utils/plain_text.dart';
 
 class TaskListItem extends StatelessWidget {
   final Task task;
+
+  /// The day being shown, to place events that last several days.
+  final DateTime? day;
   final VoidCallback? onDelete;
   final VoidCallback? onTaskChanged;
 
   const TaskListItem({
     super.key,
     required this.task,
+    this.day,
     this.onDelete,
     this.onTaskChanged,
   });
@@ -78,6 +84,7 @@ class TaskListItem extends StatelessWidget {
                     mainAxisAlignment: MainAxisAlignment.spaceBetween,
                     crossAxisAlignment: CrossAxisAlignment.start,
                     children: [
+                      if (!isCancelled) _buildDoneButton(context),
                       Expanded(
                         child: Text(
                           task.titulo,
@@ -116,20 +123,7 @@ class TaskListItem extends StatelessWidget {
                               fontWeight: FontWeight.w600),
                         ),
                       ),
-                      if (isCompleted)
-                        Container(
-                          padding: const EdgeInsets.all(8),
-                          decoration: BoxDecoration(
-                            color: Colors.green.withValues(alpha: 0.2),
-                            shape: BoxShape.circle,
-                          ),
-                          child: const Icon(
-                            Icons.check_circle,
-                            color: Colors.green,
-                            size: 24,
-                          ),
-                        )
-                      else if (isCancelled)
+                      if (isCancelled)
                         Icon(statusIcon, color: Colors.red, size: 28)
                       else if (task.estado == EstadoTarefa.pendente ||
                           task.estado == EstadoTarefa.emExecucao ||
@@ -205,6 +199,27 @@ class TaskListItem extends StatelessWidget {
                                   fontWeight: FontWeight.w600,
                                 ),
                       ),
+                      const SizedBox(width: 12),
+                      Icon(
+                          task.isEvent
+                              ? Icons.event_outlined
+                              : Icons.checklist_outlined,
+                          size: 16,
+                          color:
+                              Theme.of(context).colorScheme.onSurfaceVariant),
+                      const SizedBox(width: 6),
+                      Flexible(
+                        child: Text(
+                          _typeLabel(),
+                          style: Theme.of(context)
+                              .textTheme
+                              .labelMedium
+                              ?.copyWith(
+                                  color: Theme.of(context)
+                                      .colorScheme
+                                      .onSurfaceVariant),
+                        ),
+                      ),
                     ],
                   ),
                   const SizedBox(height: 8),
@@ -266,7 +281,8 @@ class TaskListItem extends StatelessWidget {
                         child: _buildInfoChip(
                           context,
                           icon: Icons.timer_outlined,
-                          label: '${task.duracaoMinutos} min',
+                          label:
+                              '${day == null ? task.duracaoMinutos : task.minutesOn(day!)} min',
                           isDisabled: isDisabled,
                         ),
                       ),
@@ -289,12 +305,37 @@ class TaskListItem extends StatelessWidget {
     );
   }
 
+  String _typeLabel() {
+    final place = day == null ? null : task.dayOf(day!);
+    final type = task.isEvent ? 'Evento' : 'Tarefa';
+    return place == null ? type : '$type · Dia ${place.day} de ${place.total}';
+  }
+
+  Widget _buildDoneButton(BuildContext context) {
+    final done = task.isConcluida;
+    return Padding(
+      padding: const EdgeInsets.only(right: 4),
+      child: IconButton(
+        icon: Icon(
+          done ? Icons.check_circle : Icons.radio_button_unchecked,
+          color: done ? Colors.green : Theme.of(context).colorScheme.outline,
+        ),
+        tooltip: done ? 'Voltar a por fazer' : 'Marcar como feito',
+        onPressed: () => context
+            .read<TaskBloc>()
+            .add(TaskDoneChanged(task.id, done: !done)),
+      ),
+    );
+  }
+
   Widget _buildRelativeTimeChip(BuildContext context, DateTime startTime) {
     final now = AppTimeZone.now();
     final difference = startTime.difference(now);
 
     String label;
-    if (difference.isNegative) {
+    if (task.isEvent && difference.isNegative) {
+      label = now.isBefore(task.dataFim) ? 'A decorrer' : 'Já passou';
+    } else if (difference.isNegative) {
       label = 'Atrasada';
     } else if (difference.inMinutes < 60) {
       label = 'Daqui a ${difference.inMinutes} min';

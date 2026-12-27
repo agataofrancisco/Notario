@@ -107,7 +107,14 @@ class _DashboardScreenState extends State<DashboardScreen>
     }
     _syncService.startPeriodicSync(userId);
     final imported = await _syncService.refreshGoogleCache(userId);
-    if (imported && mounted) _loadTasksForSelectedDate();
+    if (!mounted) return;
+    // Part of Google may have been imported even if something failed.
+    final error = _syncService.lastRefreshError;
+    if (imported || error != null) _loadTasksForSelectedDate();
+    final needsPerson =
+        error?.failure == GoogleCalendarFailure.reauthorizationRequired ||
+            error?.failure == GoogleCalendarFailure.permissionDenied;
+    setState(() => _googleAgendaError = needsPerson ? '$error' : null);
   }
 
   @override
@@ -162,6 +169,7 @@ class _DashboardScreenState extends State<DashboardScreen>
         await syncService.importGoogleDay(authState.user.uid, date);
         if (!mounted) return;
         unawaited(syncService.syncUser(authState.user.uid));
+        await syncService.refreshGoogleCache(authState.user.uid, now: true);
       }
       if (!mounted) return;
       _loadTasksForSelectedDate();
@@ -343,9 +351,7 @@ class _DashboardScreenState extends State<DashboardScreen>
             final visibleTasks = allTasks.where((t) => !t.isCancelada).toList();
             final completedTasks =
                 allTasks.where((t) => t.isConcluida || t.isPulada).toList();
-            final stats = _DashboardStats.fromTasks(
-              allTasks,
-            );
+            final stats = _DashboardStats.fromTasks(allTasks, _selectedDate);
             final activityRows = <_AgendaRow>[];
             for (final task in visibleTasks) {
               activityRows.add(_AgendaRow(
@@ -353,6 +359,7 @@ class _DashboardScreenState extends State<DashboardScreen>
                 isCompleted: task.isConcluida,
                 child: TaskListItem(
                   task: task,
+                  day: _selectedDate,
                   onTaskChanged: _loadTasksForSelectedDate,
                   onDelete: () => context
                       .read<TaskBloc>()
@@ -735,7 +742,7 @@ class _DashboardStats {
     required this.dayDotColor,
   });
 
-  factory _DashboardStats.fromTasks(List<Task> tasks) {
+  factory _DashboardStats.fromTasks(List<Task> tasks, DateTime day) {
     // Filtrar tarefas canceladas do total
     final validTasks = tasks.where((t) => !t.isCancelada).toList();
     final total = validTasks.length;
@@ -765,8 +772,8 @@ class _DashboardStats {
             (sum, t) =>
                 sum +
                 (t.isConcluida
-                    ? (t.tempoRealMinutos ?? t.duracaoMinutos)
-                    : t.duracaoMinutos));
+                    ? (t.tempoRealMinutos ?? t.minutesOn(day))
+                    : t.minutesOn(day)));
     final occupiedMinutes = localOccupiedMinutes;
 
     final free =
