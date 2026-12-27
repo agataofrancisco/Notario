@@ -23,6 +23,24 @@ class AppTimeZone {
   static tz.TZDateTime inAppZone(DateTime instant) =>
       tz.TZDateTime.from(instant, tz.local);
 
+  /// Reads a stored ISO 8601 value. Values written before the app stored an
+  /// offset hold the Luanda wall-clock time the person picked.
+  static DateTime parseStored(String value) {
+    final parsed = DateTime.parse(value);
+    if (parsed.isUtc) return parsed;
+    return tz.TZDateTime(
+      tz.local,
+      parsed.year,
+      parsed.month,
+      parsed.day,
+      parsed.hour,
+      parsed.minute,
+      parsed.second,
+      parsed.millisecond,
+      parsed.microsecond,
+    ).toUtc();
+  }
+
   static tz.TZDateTime at(DateTime day, int hour, int minute) =>
       tz.TZDateTime(tz.local, day.year, day.month, day.day, hour, minute);
 }

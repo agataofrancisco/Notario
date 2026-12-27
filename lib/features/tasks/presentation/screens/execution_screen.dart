@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 import 'package:flutter_bloc/flutter_bloc.dart';
 import 'package:google_fonts/google_fonts.dart';
@@ -6,6 +8,7 @@ import '../bloc/execution_bloc.dart';
 import '../../data/repositories/task_repository.dart';
 import '../../../../core/services/notification_service.dart';
 import '../../../../core/config/app_timezone.dart';
+import '../../../../core/services/sync_service.dart';
 import '../widgets/hourglass_timer.dart';
 import '../../../../shared/widgets/app_components.dart';
 import '../../../../shared/utils/plain_text.dart';
@@ -41,6 +44,9 @@ class _ExecutionView extends StatelessWidget {
     return BlocListener<ExecutionBloc, ExecutionState>(
       listener: (context, state) {
         if (state is ExecutionCompleted) {
+          // SQLite is already committed. Push the Google Tasks completion in
+          // the background; if offline, the pending row is retried later.
+          unawaited(context.read<SyncService>().syncUser(state.task!.userId));
           ScaffoldMessenger.of(context).showSnackBar(
             const SnackBar(content: Text('Tarefa concluída! Parabéns! 🚀')),
           );
@@ -110,7 +116,9 @@ class _ExecutionView extends StatelessWidget {
               onSelected: (value) async {
                 final bloc = context.read<ExecutionBloc>();
                 if (bloc.state is! ExecutionRunning &&
-                    bloc.state is! ExecutionPausedState) return;
+                    bloc.state is! ExecutionPausedState) {
+                  return;
+                }
                 if (value == 'skip') {
                   context.read<ExecutionBloc>().add(ExecutionSkipped());
                 } else if (value == 'cancel') {

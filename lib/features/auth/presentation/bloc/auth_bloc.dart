@@ -1,6 +1,7 @@
 import 'package:firebase_auth/firebase_auth.dart';
 import 'package:flutter_bloc/flutter_bloc.dart';
 import 'package:shared_preferences/shared_preferences.dart';
+import '../../../../core/services/notification_service.dart';
 import '../../../../core/services/auth_service.dart';
 import '../../../../core/services/google_calendar_service.dart';
 import './auth_event.dart';
@@ -167,6 +168,9 @@ class AuthBloc extends Bloc<AuthEvent, AuthState> {
     emit(AuthLoading());
     try {
       await _authService.signOut();
+      // The next person on this phone must not see these reminders. They are
+      // restored from the device when this person signs in again.
+      await NotificationService().cancelAllNotifications();
       await _prefs.remove(GoogleCalendarService.connectionPreferenceKey);
       await _prefs.clear();
       emit(AuthUnauthenticated());

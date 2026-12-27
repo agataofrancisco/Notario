@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 import 'package:google_fonts/google_fonts.dart';
 import 'package:intl/intl.dart';
 import '../../domain/entities/note.dart';
+import '../../../../core/config/app_timezone.dart';
 import '../../../../shared/utils/plain_text.dart';
 
 class NoteCard extends StatelessWidget {
@@ -20,7 +21,7 @@ class NoteCard extends StatelessWidget {
   Widget build(BuildContext context) {
     final hasReminder = note.lembrete != null;
     final reminderPassed =
-        hasReminder && note.lembrete!.isBefore(DateTime.now());
+        hasReminder && note.lembrete!.isBefore(AppTimeZone.now());
     final reminderColor = reminderPassed
         ? Theme.of(context).colorScheme.error
         : Theme.of(context).colorScheme.primary;
@@ -92,8 +93,8 @@ class NoteCard extends StatelessWidget {
                       const SizedBox(width: 6),
                       Text(
                         reminderPassed
-                            ? 'Lembrete passou: ${DateFormat('dd/MM/yyyy HH:mm').format(note.lembrete!)}'
-                            : 'Lembrete: ${DateFormat('dd/MM/yyyy HH:mm').format(note.lembrete!)}',
+                            ? 'Lembrete passou: ${DateFormat('dd/MM/yyyy HH:mm').format(AppTimeZone.inAppZone(note.lembrete!))}'
+                            : 'Lembrete: ${DateFormat('dd/MM/yyyy HH:mm').format(AppTimeZone.inAppZone(note.lembrete!))}',
                         style: GoogleFonts.inter(
                           fontSize: 12,
                           color: reminderColor,

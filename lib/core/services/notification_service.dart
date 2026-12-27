@@ -1,6 +1,37 @@
+import 'package:flutter/foundation.dart';
 import 'package:flutter_local_notifications/flutter_local_notifications.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 import 'package:timezone/timezone.dart' as tz;
+import '../../features/tasks/domain/entities/task.dart';
 import '../config/app_timezone.dart';
+
+/// What happened to a requested reminder. Ordered by how much the person
+/// needs to know about it.
+enum ReminderOutcome {
+  /// There was nothing in the future to schedule.
+  none,
+  scheduled,
+
+  /// Scheduled without exact alarms, so the system may deliver it late.
+  delayed,
+
+  /// Scheduled, but the person has notifications turned off.
+  blocked,
+  failed;
+
+  /// Text to add to a success message, or null when all is well.
+  String? get warning => switch (this) {
+        none || scheduled => null,
+        delayed => 'Os avisos podem chegar atrasados: activa «Alarmes e '
+            'lembretes» nas definições do telemóvel.',
+        blocked =>
+          'As notificações estão desligadas nas definições do telemóvel.',
+        failed => 'Não foi possível agendar o aviso.',
+      };
+
+  String appendTo(String message) =>
+      warning == null ? message : '$message $warning';
+}
 
 /// Serviço de notificações locais
 class NotificationService {
@@ -11,8 +42,16 @@ class NotificationService {
   final FlutterLocalNotificationsPlugin _notifications =
       FlutterLocalNotificationsPlugin();
 
+  /// Android allows 500 alarms per app and a year of imported events uses
+  /// them all, leaving none for new work. Imported events are therefore only
+  /// scheduled this far ahead; each app start brings the window forward.
+  static const _importedHorizon = Duration(days: 30);
+
+  static const _exactAlarmsAskedKey = 'exact_alarms_permission_asked_v1';
+
   bool _initialized = false;
-  void Function(String payload)? _onPayloadTap;
+  VoidCallback? _onTap;
+  String? _pendingPayload;
 
   int _stableId(String key) {
     var hash = 0x811c9dc5;
@@ -53,7 +92,21 @@ class NotificationService {
     // Solicitar permissões no Android 13+ (API 33+)
     await _requestPermissions();
 
+    // A tap that launched the app never reaches the response callback.
+    final launch = await _notifications.getNotificationAppLaunchDetails();
+    if (launch?.didNotificationLaunchApp ?? false) {
+      _pendingPayload = launch!.notificationResponse?.payload;
+    }
+
     _initialized = true;
+  }
+
+  /// Verifica se as notificações estão habilitadas no sistema (Android 13+)
+  Future<bool> areNotificationsEnabled() async {
+    final androidPlugin = _notifications.resolvePlatformSpecificImplementation<
+        AndroidFlutterLocalNotificationsPlugin>();
+    if (androidPlugin == null) return true;
+    return await androidPlugin.areNotificationsEnabled() ?? true;
   }
 
   /// Solicitar permissões necessárias
@@ -67,7 +120,12 @@ class NotificationService {
       await androidPlugin.requestNotificationsPermission();
 
       // Solicitar permissão para alarmes exatos (Android 12+)
-      await androidPlugin.requestExactAlarmsPermission();
+      // Este pedido abre as definições do sistema, por isso só se faz uma vez.
+      final preferences = await SharedPreferences.getInstance();
+      if (!(preferences.getBool(_exactAlarmsAskedKey) ?? false)) {
+        await preferences.setBool(_exactAlarmsAskedKey, true);
+        await androidPlugin.requestExactAlarmsPermission();
+      }
     }
 
     // iOS - permissões já solicitadas na inicialização
@@ -83,251 +141,280 @@ class NotificationService {
     }
   }
 
-  /// Registrar callback para quando o usuário tocar na notificação.
-  /// Exemplo de payloads:
-  /// - task:<taskId>
-  /// - note:<noteId>
-  /// - execution:<taskId>
-  void setOnPayloadTap(void Function(String payload) handler) {
-    _onPayloadTap = handler;
+  /// Called whenever a tapped notification is waiting in [takePendingPayload].
+  void setOnTap(VoidCallback handler) {
+    _onTap = handler;
   }
 
-  /// Callback quando notificação é tocada
+  /// Returns the payload of the last tapped notification once. It stays
+  /// available until a signed-in session is ready to open it.
+  String? takePendingPayload() {
+    final payload = _pendingPayload;
+    _pendingPayload = null;
+    return payload == null || payload.isEmpty ? null : payload;
+  }
+
   void _onNotificationTapped(NotificationResponse response) {
-    final payload = response.payload;
-    if (payload == null || payload.isEmpty) return;
-    _onPayloadTap?.call(payload);
+    _pendingPayload = response.payload;
+    _onTap?.call();
   }
 
-  /// Agendar notificação de tarefa (15 min antes)
-  Future<void> scheduleTaskReminder({
-    required String taskId,
-    required String title,
-    required DateTime startTime,
-    int minutesBefore = 15,
-  }) async {
-    if (!_initialized) await initialize();
+  /// Replaces the reminder and start notifications of [task]. A task that is
+  /// no longer active is left without any. Never throws: a notification
+  /// problem must not undo work already saved.
+  Future<ReminderOutcome> scheduleTaskNotifications(Task task) async {
+    try {
+      if (!_initialized) await initialize();
+      await _notifications.cancel(_stableId('reminder:${task.id}'));
+      await _notifications.cancel(_stableId('start:${task.id}'));
+      if (!task.isPendente && !task.isEmExecucao) return ReminderOutcome.none;
 
-    final reminderTime =
-        startTime.toUtc().subtract(Duration(minutes: minutesBefore));
+      final start = task.dataInicio;
+      final now = AppTimeZone.now();
+      if (!start.isAfter(now)) return ReminderOutcome.none;
+      if (task.remoteType != 'local' &&
+          start.isAfter(now.add(_importedHorizon))) {
+        return ReminderOutcome.none;
+      }
 
-    // Não agendar se já passou
-    if (reminderTime.isBefore(AppTimeZone.now().toUtc())) return;
-
-    await _notifications.zonedSchedule(
-      _stableId('reminder:$taskId'),
-      'Tarefa em $minutesBefore minutos',
-      title,
-      tz.TZDateTime.from(reminderTime, tz.local),
-      const NotificationDetails(
-        android: AndroidNotificationDetails(
-          'task_reminders',
-          'Lembretes de Tarefas',
-          channelDescription: 'Notificações para lembrar de tarefas próximas',
-          importance: Importance.high,
-          priority: Priority.high,
-          icon: '@mipmap/ic_launcher',
-        ),
-        iOS: DarwinNotificationDetails(
-          presentAlert: true,
-          presentBadge: true,
-          presentSound: true,
-        ),
-      ),
-      androidScheduleMode: AndroidScheduleMode.exactAllowWhileIdle,
-      uiLocalNotificationDateInterpretation:
-          UILocalNotificationDateInterpretation.absoluteTime,
-      payload: 'task:$taskId',
-    );
+      final mode = await _scheduleMode();
+      final minutesBefore = task.avisoAntesMinutos;
+      final reminder = start.subtract(Duration(minutes: minutesBefore));
+      if (minutesBefore > 0 && reminder.isAfter(now)) {
+        await _zonedSchedule(
+          key: 'reminder:${task.id}',
+          title: 'Tarefa em $minutesBefore minutos',
+          body: task.titulo,
+          when: reminder,
+          mode: mode,
+          details: _highPriorityDetails('task_reminders',
+              'Lembretes de Tarefas', 'Notificações para lembrar de tarefas próximas'),
+          payload: 'task:${task.id}',
+        );
+      }
+      await _zonedSchedule(
+        key: 'start:${task.id}',
+        title: 'Hora da tarefa! ⏰',
+        body: task.titulo,
+        when: start,
+        mode: mode,
+        details: _highPriorityDetails('task_start', 'Início de Tarefas',
+            'Notificações no horário da tarefa'),
+        payload: 'task_start:${task.id}',
+      );
+      return await _outcomeFor(mode);
+    } catch (error) {
+      return _failure('task ${task.id}', error);
+    }
   }
 
-  /// Agendar notificação no horário da tarefa
-  Future<void> scheduleTaskStartNotification({
-    required String taskId,
-    required String title,
-    required DateTime startTime,
-  }) async {
-    if (!_initialized) await initialize();
-
-    final startUtc = startTime.toUtc();
-    if (startUtc.isBefore(AppTimeZone.now().toUtc())) return;
-
-    await _notifications.zonedSchedule(
-      _stableId('start:$taskId'),
-      'Hora da tarefa! ⏰',
-      title,
-      tz.TZDateTime.from(startUtc, tz.local),
-      const NotificationDetails(
-        android: AndroidNotificationDetails(
-          'task_start',
-          'Início de Tarefas',
-          channelDescription: 'Notificações no horário da tarefa',
-          importance: Importance.high,
-          priority: Priority.high,
-          icon: '@mipmap/ic_launcher',
-        ),
-        iOS: DarwinNotificationDetails(
-          presentAlert: true,
-          presentBadge: true,
-          presentSound: true,
-        ),
-      ),
-      androidScheduleMode: AndroidScheduleMode.exactAllowWhileIdle,
-      uiLocalNotificationDateInterpretation:
-          UILocalNotificationDateInterpretation.absoluteTime,
-      payload: 'task_start:$taskId',
-    );
-  }
-
-  /// Agendar notificação de nota
-  Future<void> scheduleNoteReminder({
+  /// Replaces the reminder of a note. Never throws, for the same reason as
+  /// [scheduleTaskNotifications].
+  Future<ReminderOutcome> scheduleNoteReminder({
     required String noteId,
     required String title,
     required String content,
     required DateTime reminderTime,
   }) async {
-    if (!_initialized) await initialize();
+    try {
+      if (!_initialized) await initialize();
+      await _notifications.cancel(_stableId('note:$noteId'));
+      if (!reminderTime.isAfter(AppTimeZone.now())) return ReminderOutcome.none;
 
-    // Não agendar se já passou
-    if (reminderTime.toUtc().isBefore(AppTimeZone.now().toUtc())) return;
+      final mode = await _scheduleMode();
+      await _zonedSchedule(
+        key: 'note:$noteId',
+        title: title,
+        body: content,
+        when: reminderTime,
+        mode: mode,
+        details: _highPriorityDetails('note_reminders', 'Lembretes de Notas',
+            'Notificações para lembretes de notas'),
+        payload: 'note:$noteId',
+      );
+      return await _outcomeFor(mode);
+    } catch (error) {
+      return _failure('note $noteId', error);
+    }
+  }
 
-    await _notifications.zonedSchedule(
-      _stableId('note:$noteId'),
-      title,
-      content,
-      tz.TZDateTime.from(reminderTime, tz.local),
-      const NotificationDetails(
+  /// Exact alarms can be refused by the person or by Android itself. A late
+  /// notification is better than none.
+  Future<AndroidScheduleMode> _scheduleMode() async {
+    final androidPlugin = _notifications.resolvePlatformSpecificImplementation<
+        AndroidFlutterLocalNotificationsPlugin>();
+    final exact = await androidPlugin?.canScheduleExactNotifications() ?? true;
+    return exact
+        ? AndroidScheduleMode.exactAllowWhileIdle
+        : AndroidScheduleMode.inexactAllowWhileIdle;
+  }
+
+  Future<ReminderOutcome> _outcomeFor(AndroidScheduleMode mode) async {
+    if (!await areNotificationsEnabled()) return ReminderOutcome.blocked;
+    return mode == AndroidScheduleMode.exactAllowWhileIdle
+        ? ReminderOutcome.scheduled
+        : ReminderOutcome.delayed;
+  }
+
+  ReminderOutcome _failure(String subject, Object error) {
+    if (kDebugMode) {
+      debugPrint('Notification scheduling failed for $subject: $error');
+    }
+    return ReminderOutcome.failed;
+  }
+
+  Future<void> _zonedSchedule({
+    required String key,
+    required String title,
+    required String body,
+    required DateTime when,
+    required AndroidScheduleMode mode,
+    required NotificationDetails details,
+    required String payload,
+  }) =>
+      _notifications.zonedSchedule(
+        _stableId(key),
+        title,
+        body,
+        AppTimeZone.inAppZone(when),
+        details,
+        androidScheduleMode: mode,
+        uiLocalNotificationDateInterpretation:
+            UILocalNotificationDateInterpretation.absoluteTime,
+        payload: payload,
+      );
+
+  NotificationDetails _highPriorityDetails(
+          String channelId, String channelName, String description) =>
+      NotificationDetails(
         android: AndroidNotificationDetails(
-          'note_reminders',
-          'Lembretes de Notas',
-          channelDescription: 'Notificações para lembretes de notas',
+          channelId,
+          channelName,
+          channelDescription: description,
           importance: Importance.high,
           priority: Priority.high,
+          playSound: true,
           icon: '@mipmap/ic_launcher',
         ),
-        iOS: DarwinNotificationDetails(
+        iOS: const DarwinNotificationDetails(
           presentAlert: true,
           presentBadge: true,
           presentSound: true,
         ),
-      ),
-      androidScheduleMode: AndroidScheduleMode.exactAllowWhileIdle,
-      uiLocalNotificationDateInterpretation:
-          UILocalNotificationDateInterpretation.absoluteTime,
-      payload: 'note:$noteId',
-    );
-  }
+      );
 
   /// Agendar notificações do timer de execução
   Future<void> scheduleTimerNotifications({
     required String taskId,
     required String title,
     required DateTime endTime,
-  }) async {
-    if (!_initialized) await initialize();
+  }) =>
+      _guarded('timer of $taskId', () async {
+        if (!_initialized) await initialize();
+        final now = AppTimeZone.now();
+        if (!endTime.isAfter(now)) return;
+        final mode = await _scheduleMode();
 
-    // Notificação de término (0 minutos restantes)
-    if (endTime.toUtc().isAfter(AppTimeZone.now().toUtc())) {
-      await _notifications.zonedSchedule(
-        _stableId('end:$taskId'),
-        'Tempo esgotado! ⏳',
-        'O tempo para "$title" terminou.',
-        tz.TZDateTime.from(endTime, tz.local),
-        const NotificationDetails(
-          android: AndroidNotificationDetails(
-            'timer_end',
-            'Término de Timer',
-            channelDescription: 'Notificações de término de atividade',
-            importance: Importance.max,
-            priority: Priority.max,
-            playSound: true,
-            enableVibration: true,
-            fullScreenIntent: true,
+        await _zonedSchedule(
+          key: 'end:$taskId',
+          title: 'Tempo esgotado! ⏳',
+          body: 'O tempo para "$title" terminou.',
+          when: endTime,
+          mode: mode,
+          details: const NotificationDetails(
+            android: AndroidNotificationDetails(
+              'timer_end',
+              'Término de Timer',
+              channelDescription: 'Notificações de término de atividade',
+              importance: Importance.max,
+              priority: Priority.max,
+              playSound: true,
+              enableVibration: true,
+              fullScreenIntent: true,
+            ),
+            iOS: DarwinNotificationDetails(
+              presentAlert: true,
+              presentSound: true,
+              interruptionLevel: InterruptionLevel.timeSensitive,
+            ),
           ),
-          iOS: DarwinNotificationDetails(
-            presentAlert: true,
-            presentSound: true,
-            interruptionLevel: InterruptionLevel.timeSensitive,
+          payload: 'timer_end:$taskId',
+        );
+
+        // Aviso de 5 minutos restantes (se houver tempo)
+        final warningTime = endTime.subtract(const Duration(minutes: 5));
+        if (!warningTime.isAfter(now)) return;
+        await _zonedSchedule(
+          key: 'warning:$taskId',
+          title: '5 minutos restantes ⏱️',
+          body: 'Finalize "$title" em breve.',
+          when: warningTime,
+          mode: mode,
+          details: const NotificationDetails(
+            android: AndroidNotificationDetails(
+              'timer_warning',
+              'Aviso de Timer',
+              channelDescription: 'Avisos de pouco tempo restante',
+              importance: Importance.high,
+              priority: Priority.high,
+            ),
+            iOS: DarwinNotificationDetails(
+              presentAlert: true,
+              presentSound: true,
+            ),
           ),
-        ),
-        androidScheduleMode: AndroidScheduleMode.exactAllowWhileIdle,
-        uiLocalNotificationDateInterpretation:
-            UILocalNotificationDateInterpretation.absoluteTime,
-        payload: 'timer_end:$taskId',
-      );
+          payload: 'timer_warn:$taskId',
+        );
+      });
+
+  /// Shows that the planned time is over, in place of the scheduled end
+  /// notification, so the person sees a single alert.
+  Future<void> showTimeExpired(Task task) =>
+      _guarded('expiry of ${task.id}', () async {
+        if (!_initialized) await initialize();
+        final id = _stableId('end:${task.id}');
+        await _notifications.cancel(id);
+        await _notifications.show(
+          id,
+          'Tempo Esgotado! ⏰',
+          "O tempo para '${task.titulo}' acabou. Deseja concluir ou continuar?",
+          _highPriorityDetails('immediate', 'Notificações Imediatas',
+              'Notificações instantâneas'),
+          payload: 'execution:${task.id}',
+        );
+      });
+
+  /// Cancels every notification of a task.
+  Future<void> cancelNotification(String taskId) =>
+      _cancelKeys(['reminder', 'start', 'end', 'warning'], taskId);
+
+  /// Cancels only the focus timer notifications of a task.
+  Future<void> cancelTimerNotifications(String taskId) =>
+      _cancelKeys(['end', 'warning'], taskId);
+
+  Future<void> cancelNoteReminder(String noteId) =>
+      _cancelKeys(['note'], noteId);
+
+  Future<void> _cancelKeys(List<String> kinds, String id) =>
+      _guarded('cancellation for $id', () async {
+        for (final kind in kinds) {
+          await _notifications.cancel(_stableId('$kind:$id'));
+        }
+      });
+
+  /// Notifications are a complement: a platform failure is logged and never
+  /// interrupts the action that caused it.
+  Future<void> _guarded(String subject, Future<void> Function() action) async {
+    try {
+      await action();
+    } catch (error) {
+      if (kDebugMode) debugPrint('Notification skipped ($subject): $error');
     }
-
-    // Aviso de 5 minutos restantes (se houver tempo)
-    final warningTime = endTime.subtract(const Duration(minutes: 5));
-    if (warningTime.toUtc().isAfter(AppTimeZone.now().toUtc())) {
-      await _notifications.zonedSchedule(
-        _stableId('warning:$taskId'),
-        '5 minutos restantes ⏱️',
-        'Finalize "$title" em breve.',
-        tz.TZDateTime.from(warningTime, tz.local),
-        const NotificationDetails(
-          android: AndroidNotificationDetails(
-            'timer_warning',
-            'Aviso de Timer',
-            channelDescription: 'Avisos de pouco tempo restante',
-            importance: Importance.high,
-            priority: Priority.high,
-          ),
-          iOS: DarwinNotificationDetails(
-            presentAlert: true,
-            presentSound: true,
-          ),
-        ),
-        androidScheduleMode: AndroidScheduleMode.exactAllowWhileIdle,
-        uiLocalNotificationDateInterpretation:
-            UILocalNotificationDateInterpretation.absoluteTime,
-        payload: 'timer_warn:$taskId',
-      );
-    }
-  }
-
-  /// Cancelar notificação
-  Future<void> cancelNotification(String id) async {
-    await _notifications.cancel(_stableId('reminder:$id'));
-    await _notifications.cancel(_stableId('start:$id'));
-    await _notifications.cancel(_stableId('end:$id'));
-    await _notifications.cancel(_stableId('warning:$id'));
   }
 
   /// Cancelar todas as notificações
-  Future<void> cancelAllNotifications() async {
-    await _notifications.cancelAll();
-  }
-
-  /// Mostrar notificação imediata
-  Future<void> showImmediateNotification({
-    required String title,
-    required String body,
-    String? payload,
-  }) async {
-    if (!_initialized) await initialize();
-
-    await _notifications.show(
-      DateTime.now().millisecondsSinceEpoch % 100000,
-      title,
-      body,
-      const NotificationDetails(
-        android: AndroidNotificationDetails(
-          'immediate',
-          'Notificações Imediatas',
-          channelDescription: 'Notificações instantâneas',
-          importance: Importance.high,
-          priority: Priority.high,
-        ),
-        iOS: DarwinNotificationDetails(
-          presentAlert: true,
-          presentBadge: true,
-          presentSound: true,
-        ),
-      ),
-      payload: payload,
-    );
-  }
+  Future<void> cancelAllNotifications() =>
+      _guarded('cancel all', _notifications.cancelAll);
 
   /// Solicitar permissões (iOS)
   Future<bool> requestPermissions() async {
@@ -419,7 +506,7 @@ class NotificationService {
           presentSound: true,
         ),
       ),
-      androidScheduleMode: AndroidScheduleMode.exactAllowWhileIdle,
+      androidScheduleMode: await _scheduleMode(),
       uiLocalNotificationDateInterpretation:
           UILocalNotificationDateInterpretation.absoluteTime,
       payload: 'weekly_summary:$userId',
@@ -472,7 +559,7 @@ class NotificationService {
           presentSound: true,
         ),
       ),
-      androidScheduleMode: AndroidScheduleMode.exactAllowWhileIdle,
+      androidScheduleMode: await _scheduleMode(),
       uiLocalNotificationDateInterpretation:
           UILocalNotificationDateInterpretation.absoluteTime,
       payload: 'weekly_planning:$userId',

@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 import 'package:flutter_bloc/flutter_bloc.dart';
 import 'package:shared_preferences/shared_preferences.dart';
@@ -22,9 +24,7 @@ import 'features/progress/data/progress_repository.dart';
 import 'shared/theme/app_theme.dart';
 import 'features/notes/presentation/bloc/note_bloc.dart';
 import 'features/notes/data/repositories/note_repository.dart';
-import 'features/notes/presentation/screens/note_list_screen.dart';
-import 'features/tasks/presentation/screens/task_list_screen.dart';
-import 'features/tasks/presentation/screens/execution_screen.dart';
+import 'notification_navigation.dart';
 
 class NotarioApp extends StatelessWidget {
   final SharedPreferences prefs;
@@ -39,41 +39,21 @@ class NotarioApp extends StatelessWidget {
     this.authService,
   });
 
+  /// Opens the tapped notification once a session is ready. Until then the
+  /// notification service keeps it.
+  static void _openPendingNotification() {
+    final navigator = _navigatorKey.currentState;
+    if (navigator == null) return;
+    if (navigator.context.read<AuthBloc>().state is! AuthAuthenticated) return;
+    final payload = NotificationService().takePendingPayload();
+    if (payload != null) {
+      unawaited(openNotificationPayload(navigator, payload));
+    }
+  }
+
   @override
   Widget build(BuildContext context) {
-    // Registrar callback para navegação via notificação (payload)
-    // Mantemos simples: usa rotas nomeadas, sem router adicional.
-    final notificationService = NotificationService();
-    notificationService.setOnPayloadTap((payload) async {
-      final nav = _navigatorKey.currentState;
-      if (nav == null) return;
-
-      if (payload.startsWith('task:')) {
-        nav.push(MaterialPageRoute(builder: (_) => const TaskListScreen()));
-        return;
-      }
-      if (payload.startsWith('note:')) {
-        nav.push(MaterialPageRoute(builder: (_) => const NoteListScreen()));
-        return;
-      }
-      if (payload.startsWith('execution:')) {
-        final taskId = payload.substring('execution:'.length);
-        final repo = getItMaybeRead<TaskRepository>(nav.context);
-        if (repo == null) {
-          nav.pushNamed('/tasks');
-          return;
-        }
-        final task = await repo.getById(taskId);
-        if (task == null) {
-          nav.pushNamed('/tasks');
-          return;
-        }
-        nav.push(
-          MaterialPageRoute(builder: (_) => ExecutionScreen(task: task)),
-        );
-        return;
-      }
-    });
+    NotificationService().setOnTap(_openPendingNotification);
 
     return MultiRepositoryProvider(
       providers: [
@@ -121,6 +101,7 @@ class NotarioApp extends StatelessWidget {
             calendarService: context.read<GoogleCalendarService>(),
             notificationService: context.read<NotificationService>(),
             progressBackupService: context.read<ProgressBackupService>(),
+            noteRepository: context.read<NoteRepository>(),
           ),
         ),
       ],
@@ -157,7 +138,10 @@ class NotarioApp extends StatelessWidget {
           theme: AppTheme.lightTheme,
           darkTheme: AppTheme.darkTheme,
           themeMode: ThemeMode.system,
-          home: BlocBuilder<AuthBloc, AuthState>(
+          home: BlocConsumer<AuthBloc, AuthState>(
+            listenWhen: (_, state) => state is AuthAuthenticated,
+            listener: (_, __) => WidgetsBinding.instance
+                .addPostFrameCallback((_) => _openPendingNotification()),
             builder: (context, state) {
               if (state is AuthLoading || state is AuthInitial) {
                 return const Scaffold(
@@ -177,13 +161,5 @@ class NotarioApp extends StatelessWidget {
         ),
       ),
     );
-  }
-}
-
-T? getItMaybeRead<T>(BuildContext context) {
-  try {
-    return RepositoryProvider.of<T>(context);
-  } catch (_) {
-    return null;
   }
 }

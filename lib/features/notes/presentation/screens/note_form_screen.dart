@@ -5,12 +5,21 @@ import '../../domain/entities/note.dart';
 import '../bloc/note_bloc.dart';
 import '../../../auth/presentation/bloc/auth_bloc.dart';
 import '../../../auth/presentation/bloc/auth_state.dart';
+import '../../../../core/config/app_timezone.dart';
 import '../../../../shared/utils/plain_text.dart';
 
 class NoteFormScreen extends StatefulWidget {
   final Note? note;
 
   const NoteFormScreen({super.key, this.note});
+
+  /// The Luanda instant for the picked date and time, or null if it is not
+  /// in the future.
+  static DateTime? resolveReminder(
+      DateTime date, TimeOfDay time, DateTime now) {
+    final reminder = AppTimeZone.at(date, time.hour, time.minute);
+    return reminder.isAfter(now) ? reminder : null;
+  }
 
   @override
   State<NoteFormScreen> createState() => _NoteFormScreenState();
@@ -42,39 +51,54 @@ class _NoteFormScreenState extends State<NoteFormScreen> {
   }
 
   Future<void> _selectReminder() async {
+    final now = AppTimeZone.now();
+    final current = _lembrete;
+    final initial = current != null && current.isAfter(now)
+        ? AppTimeZone.inAppZone(current)
+        : now.add(const Duration(hours: 1));
+
     final date = await showDatePicker(
       context: context,
-      initialDate: _lembrete ?? DateTime.now().add(const Duration(hours: 1)),
-      firstDate: DateTime.now(),
-      lastDate: DateTime.now().add(const Duration(days: 365)),
+      initialDate: initial,
+      firstDate: now,
+      lastDate: now.add(const Duration(days: 365)),
+      currentDate: now,
     );
-
-    if (date == null) return;
-
-    if (!mounted) return;
+    if (date == null || !mounted) return;
 
     final time = await showTimePicker(
       context: context,
-      initialTime: TimeOfDay.fromDateTime(
-        _lembrete ?? DateTime.now().add(const Duration(hours: 1)),
-      ),
+      initialTime: TimeOfDay.fromDateTime(initial),
     );
+    if (time == null || !mounted) return;
 
-    if (time == null) return;
+    final reminder =
+        NoteFormScreen.resolveReminder(date, time, AppTimeZone.now());
+    if (reminder == null) {
+      _showPastReminderMessage();
+      return;
+    }
+    setState(() => _lembrete = reminder);
+  }
 
-    setState(() {
-      _lembrete = DateTime(
-        date.year,
-        date.month,
-        date.day,
-        time.hour,
-        time.minute,
-      );
-    });
+  void _showPastReminderMessage() {
+    ScaffoldMessenger.of(context).showSnackBar(
+      const SnackBar(content: Text('Escolha um horário futuro.')),
+    );
   }
 
   void _saveNote() {
     if (!_formKey.currentState!.validate()) return;
+
+    // The picked time may have passed while the form was open. A reminder
+    // that was already in the past before editing is left alone.
+    final reminder = _lembrete;
+    if (reminder != null &&
+        reminder != widget.note?.lembrete &&
+        !reminder.isAfter(AppTimeZone.now())) {
+      _showPastReminderMessage();
+      return;
+    }
 
     final authState = context.read<AuthBloc>().state;
     if (authState is! AuthAuthenticated) {
@@ -87,14 +111,14 @@ class _NoteFormScreenState extends State<NoteFormScreen> {
     setState(() => _isLoading = true);
 
     final note = Note(
-      id: widget.note?.id ?? DateTime.now().millisecondsSinceEpoch.toString(),
+      id: widget.note?.id ?? AppTimeZone.now().millisecondsSinceEpoch.toString(),
       userId: authState.user.uid,
       titulo: _tituloController.text.trim(),
       conteudo: _conteudoController.text.trim(),
       lembrete: _lembrete,
       notificacaoEnviada: false,
-      criadoEm: widget.note?.criadoEm ?? DateTime.now(),
-      atualizadoEm: DateTime.now(),
+      criadoEm: widget.note?.criadoEm ?? AppTimeZone.now(),
+      atualizadoEm: AppTimeZone.now(),
     );
 
     if (widget.note == null) {
@@ -192,7 +216,7 @@ class _NoteFormScreenState extends State<NoteFormScreen> {
                         ),
                         title: Text(
                           _lembrete != null
-                              ? 'Lembrete: ${DateFormat('dd/MM/yyyy HH:mm').format(_lembrete!)}'
+                              ? 'Lembrete: ${DateFormat('dd/MM/yyyy HH:mm').format(AppTimeZone.inAppZone(_lembrete!))}'
                               : 'Adicionar lembrete',
                         ),
                         subtitle: _lembrete != null
@@ -239,7 +263,7 @@ class _NoteFormScreenState extends State<NoteFormScreen> {
   }
 
   String _getRelativeTime(DateTime dateTime) {
-    final now = DateTime.now();
+    final now = AppTimeZone.now();
     final difference = dateTime.difference(now);
 
     if (difference.isNegative) {

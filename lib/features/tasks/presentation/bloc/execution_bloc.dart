@@ -1,9 +1,11 @@
 import 'dart:async';
+
 import 'package:flutter_bloc/flutter_bloc.dart';
 import 'package:equatable/equatable.dart';
 import '../../domain/entities/task.dart';
 import '../../data/repositories/task_repository.dart';
 import '../../../../core/services/notification_service.dart';
+import '../../../../core/config/app_timezone.dart';
 
 // Events
 abstract class ExecutionEvent extends Equatable {
@@ -124,6 +126,14 @@ class ExecutionBloc extends Bloc<ExecutionEvent, ExecutionState> {
   DateTime? _runningSinceUtc;
   bool _timeExpiredNotified = false;
 
+  static final Set<ExecutionBloc> _open = {};
+  String? _focusedTaskId;
+  bool _closing = false;
+
+  /// Whether a focus screen for this task is already open.
+  static bool isFocusOpen(String taskId) =>
+      _open.any((bloc) => bloc._focusedTaskId == taskId);
+
   ExecutionBloc({
     required TaskRepository repository,
     required NotificationService notificationService,
@@ -153,13 +163,20 @@ class ExecutionBloc extends Bloc<ExecutionEvent, ExecutionState> {
   @override
   Future<void> close() async {
     _timer?.cancel();
+    _closing = true;
+    _open.remove(this);
+    final task = state.task;
+    final wasRunning = state is ExecutionRunning && task != null;
     try {
-      if (state is ExecutionRunning && state.task != null) {
-        await _repository.pauseFocusSession(state.task!.id, _currentElapsed());
+      if (wasRunning) {
+        await _repository.pauseFocusSession(task.id, _currentElapsed());
       }
     } finally {
       await super.close();
       _timer?.cancel();
+      if (wasRunning) {
+        await _notificationService.cancelTimerNotifications(task.id);
+      }
     }
   }
 
@@ -181,17 +198,34 @@ class ExecutionBloc extends Bloc<ExecutionEvent, ExecutionState> {
       return;
     }
 
-    // A notification failure must not invalidate a persisted focus session.
-    try {
-      await _notificationService.cancelNotification(event.task.id);
-      await _notificationService.cancelNotification('start_${event.task.id}');
-    } catch (_) {
-      // Notification permissions are optional.
-    }
+    await _notificationService.cancelNotification(event.task.id);
+    if (await _stoppedByClosing(event.task.id)) return;
+    _focusedTaskId = event.task.id;
+    _open.add(this);
 
     emit(ExecutionRunning(
         task: event.task, elapsedSeconds: _baseElapsedSeconds));
     _startTicker();
+    await _scheduleTimerNotifications(event.task);
+  }
+
+  /// The screen can close while a session is still being opened in storage.
+  /// Then nobody is left to pause it, so it is paused here.
+  Future<bool> _stoppedByClosing(String taskId) async {
+    if (!_closing) return false;
+    await _repository.pauseFocusSession(taskId, _currentElapsed());
+    return true;
+  }
+
+  /// Announces the end of the time still left, counted from now.
+  Future<void> _scheduleTimerNotifications(Task task) async {
+    await _notificationService.scheduleTimerNotifications(
+      taskId: task.id,
+      title: task.titulo,
+      endTime: AppTimeZone.now().add(
+          Duration(seconds: task.duracaoMinutos * 60 - _currentElapsed())),
+    );
+    if (_closing) await _notificationService.cancelTimerNotifications(task.id);
   }
 
   Future<void> _onPaused(
@@ -202,6 +236,7 @@ class ExecutionBloc extends Bloc<ExecutionEvent, ExecutionState> {
       _baseElapsedSeconds = elapsed;
       _runningSinceUtc = null;
       await _repository.pauseFocusSession(state.task!.id, elapsed);
+      await _notificationService.cancelTimerNotifications(state.task!.id);
       emit(ExecutionPausedState(task: state.task!, elapsedSeconds: elapsed));
     }
   }
@@ -221,6 +256,7 @@ class ExecutionBloc extends Bloc<ExecutionEvent, ExecutionState> {
         _baseElapsedSeconds = elapsed;
         _runningSinceUtc = null;
         await _repository.pauseFocusSession(state.task!.id, elapsed);
+        await _notificationService.cancelTimerNotifications(state.task!.id);
         emit(ExecutionPausedState(task: state.task!, elapsedSeconds: elapsed));
       }
     } finally {
@@ -233,9 +269,11 @@ class ExecutionBloc extends Bloc<ExecutionEvent, ExecutionState> {
     if (state is ExecutionPausedState) {
       _baseElapsedSeconds = await _repository.startFocusSession(state.task!.id);
       _runningSinceUtc = DateTime.now().toUtc();
-      emit(ExecutionRunning(
-          task: state.task!, elapsedSeconds: _baseElapsedSeconds));
+      final task = state.task!;
+      if (await _stoppedByClosing(task.id)) return;
+      emit(ExecutionRunning(task: task, elapsedSeconds: _baseElapsedSeconds));
       _startTicker();
+      await _scheduleTimerNotifications(task);
     }
   }
 
@@ -246,6 +284,7 @@ class ExecutionBloc extends Bloc<ExecutionEvent, ExecutionState> {
     if (task != null && state is ExecutionRunning) {
       final elapsed = _currentElapsed();
       await _repository.pauseFocusSession(task.id, elapsed);
+      await _notificationService.cancelTimerNotifications(task.id);
     }
     _runningSinceUtc = null;
     emit(const ExecutionInitial());
@@ -257,6 +296,7 @@ class ExecutionBloc extends Bloc<ExecutionEvent, ExecutionState> {
     final task = state.task;
     if (task != null) {
       await _repository.skipTask(task.id);
+      await _notificationService.cancelNotification(task.id);
     }
     emit(const ExecutionInitial());
   }
@@ -268,6 +308,11 @@ class ExecutionBloc extends Bloc<ExecutionEvent, ExecutionState> {
     final task = state.task;
     if (task != null) {
       await _repository.rescheduleTask(task.id, event.newDate);
+      await _notificationService.cancelTimerNotifications(task.id);
+      await _notificationService.scheduleTaskNotifications(task.copyWith(
+        dataInicio: event.newDate,
+        estado: EstadoTarefa.pendente,
+      ));
     }
     emit(const ExecutionInitial());
   }
@@ -279,6 +324,7 @@ class ExecutionBloc extends Bloc<ExecutionEvent, ExecutionState> {
     final task = state.task;
     if (task != null) {
       await _repository.cancelTask(task.id);
+      await _notificationService.cancelNotification(task.id);
     }
     emit(const ExecutionInitial());
   }
@@ -307,9 +353,11 @@ class ExecutionBloc extends Bloc<ExecutionEvent, ExecutionState> {
       await _repository.pauseFocusSession(task.id, elapsed);
       await _repository.completeTask(task.id, totalMinutes);
     } catch (_) {
+      await _notificationService.cancelTimerNotifications(task.id);
       emit(ExecutionCompletionFailure(task: task, elapsedSeconds: elapsed));
       return;
     }
+    await _notificationService.cancelNotification(task.id);
 
     emit(ExecutionCompleted(
       task: task,
@@ -333,12 +381,7 @@ class ExecutionBloc extends Bloc<ExecutionEvent, ExecutionState> {
     final totalSeconds = (state.task!.duracaoMinutos) * 60;
     if (elapsed >= totalSeconds && !_timeExpiredNotified) {
       _timeExpiredNotified = true;
-      _notificationService.showImmediateNotification(
-        title: "Tempo Esgotado! ⏰",
-        body:
-            "O tempo para '${state.task!.titulo}' acabou. Deseja concluir ou continuar?",
-        payload: "execution:${state.task!.id}",
-      );
+      unawaited(_notificationService.showTimeExpired(state.task!));
     }
   }
 

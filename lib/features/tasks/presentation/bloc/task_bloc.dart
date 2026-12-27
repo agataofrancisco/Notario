@@ -1,5 +1,4 @@
 import 'dart:async';
-import 'package:flutter/foundation.dart';
 import 'package:flutter_bloc/flutter_bloc.dart';
 import 'package:equatable/equatable.dart';
 import '../../domain/entities/task.dart';
@@ -341,10 +340,11 @@ class TaskBloc extends Bloc<TaskEvent, TaskState> {
 
       // Notification permission/alarm failures must not turn a committed
       // local task into an apparent create failure.
-      await _scheduleNotifications(taskToSave);
+      final outcome =
+          await _notificationService.scheduleTaskNotifications(taskToSave);
 
-      emit(const TaskOperationSuccess(
-          'Tarefa guardada no dispositivo. Será sincronizada quando houver rede.'));
+      emit(TaskOperationSuccess(outcome.appendTo(
+          'Tarefa guardada no dispositivo. Será sincronizada quando houver rede.')));
     } catch (e) {
       emit(TaskError('Erro ao criar tarefa: ${e.toString()}'));
     }
@@ -360,9 +360,10 @@ class TaskBloc extends Bloc<TaskEvent, TaskState> {
       // Guardar primeiro: o Calendar é uma integração opcional.
       await _repository.update(taskToSave);
 
-      await _cancelNotifications(taskToSave.id);
-      await _scheduleNotifications(taskToSave);
-      emit(const TaskOperationSuccess('Tarefa atualizada no dispositivo.'));
+      final outcome =
+          await _notificationService.scheduleTaskNotifications(taskToSave);
+      emit(TaskOperationSuccess(
+          outcome.appendTo('Tarefa atualizada no dispositivo.')));
     } catch (e) {
       emit(TaskError('Erro ao atualizar tarefa: ${e.toString()}'));
     }
@@ -374,43 +375,10 @@ class TaskBloc extends Bloc<TaskEvent, TaskState> {
   ) async {
     try {
       await _repository.delete(event.taskId);
-      await _cancelNotifications(event.taskId);
+      await _notificationService.cancelNotification(event.taskId);
       emit(const TaskOperationSuccess('Tarefa eliminada com sucesso!'));
     } catch (e) {
       emit(TaskError('Erro ao eliminar tarefa: ${e.toString()}'));
-    }
-  }
-
-  Future<void> _scheduleNotifications(Task task) async {
-    try {
-      await _notificationService.scheduleTaskReminder(
-        taskId: task.id,
-        title: task.titulo,
-        startTime: task.dataInicio,
-        minutesBefore: task.avisoAntesMinutos,
-      );
-      await _notificationService.scheduleTaskStartNotification(
-        taskId: task.id,
-        title: task.titulo,
-        startTime: task.dataInicio,
-      );
-    } catch (error, stackTrace) {
-      if (kDebugMode) {
-        debugPrint('Notification schedule deferred for ${task.id}: $error');
-        debugPrintStack(stackTrace: stackTrace);
-      }
-    }
-  }
-
-  Future<void> _cancelNotifications(String taskId) async {
-    try {
-      await _notificationService.cancelNotification(taskId);
-      await _notificationService.cancelNotification('start_$taskId');
-    } catch (error, stackTrace) {
-      if (kDebugMode) {
-        debugPrint('Notification cancellation skipped for $taskId: $error');
-        debugPrintStack(stackTrace: stackTrace);
-      }
     }
   }
 
@@ -432,6 +400,7 @@ class TaskBloc extends Bloc<TaskEvent, TaskState> {
   ) async {
     try {
       await _repository.completeTask(event.taskId, event.tempoRealMinutos);
+      await _notificationService.cancelNotification(event.taskId);
       emit(const TaskOperationSuccess('Tarefa concluída!'));
     } catch (e) {
       emit(TaskError('Erro ao concluir tarefa: ${e.toString()}'));
@@ -444,6 +413,7 @@ class TaskBloc extends Bloc<TaskEvent, TaskState> {
   ) async {
     try {
       await _repository.skipTask(event.taskId);
+      await _notificationService.cancelNotification(event.taskId);
       emit(const TaskOperationSuccess('Tarefa pulada'));
     } catch (e) {
       emit(TaskError('Erro ao pular tarefa: ${e.toString()}'));

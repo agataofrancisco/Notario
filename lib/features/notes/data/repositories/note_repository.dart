@@ -1,11 +1,15 @@
 import 'package:sqflite/sqflite.dart';
+import '../../../../core/config/app_timezone.dart';
 import '../../../../core/database/database_helper.dart';
 import '../../domain/entities/note.dart';
 
 /// Notes are stored on-device so creating and reading them never requires
 /// Firestore or an active connection.
 class NoteRepository {
-  final DatabaseHelper _databaseHelper = DatabaseHelper.instance;
+  NoteRepository({DatabaseHelper? databaseHelper})
+      : _databaseHelper = databaseHelper ?? DatabaseHelper.instance;
+
+  final DatabaseHelper _databaseHelper;
 
   Future<void> create(Note note) async {
     final db = await _databaseHelper.database;
@@ -37,9 +41,20 @@ class NoteRepository {
       'notes',
       where: 'user_id = ?',
       whereArgs: [userId],
-      orderBy: 'criado_em DESC',
     );
-    return rows.map(Note.fromMap).toList();
+    // Sorted here because older rows have no offset and do not compare
+    // correctly, as text, with the UTC values written now.
+    return rows.map(Note.fromMap).toList()
+      ..sort((a, b) => b.criadoEm.compareTo(a.criadoEm));
+  }
+
+  /// Durable source for reminder recovery after app restart.
+  Future<List<Note>> getFutureReminders(String userId) async {
+    final now = AppTimeZone.now();
+    return (await getByUserId(userId))
+        .where((note) => note.lembrete?.isAfter(now) ?? false)
+        .toList()
+      ..sort((a, b) => a.lembrete!.compareTo(b.lembrete!));
   }
 
   Future<List<Note>> getPendingReminders(String userId) async {

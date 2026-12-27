@@ -110,8 +110,8 @@ void main() {
     await tester.pumpAndSettle();
 
     expect(find.text('18/11/2026 às 09:30'), findsOneWidget);
-    await tester.ensureVisible(find.text('Salvar Alterações'));
-    await tester.tap(find.text('Salvar Alterações'));
+    await tester.ensureVisible(find.text('Guardar alterações'));
+    await tester.tap(find.text('Guardar alterações'));
     await tester.pumpAndSettle();
     expect(
       find.text('O prazo tem de ser igual ou posterior ao fim planeado.'),
@@ -127,10 +127,10 @@ void main() {
 
     tester.view.viewInsets = const FakeViewPadding(bottom: 280);
     await tester.pumpAndSettle();
-    await tester.ensureVisible(find.text('Salvar Alterações'));
+    await tester.ensureVisible(find.text('Guardar alterações'));
     await tester.pumpAndSettle();
     expect(
-        tester.getRect(find.text('Salvar Alterações')).bottom, lessThan(360));
+        tester.getRect(find.text('Guardar alterações')).bottom, lessThan(360));
     expect(tester.takeException(), isNull);
   });
 

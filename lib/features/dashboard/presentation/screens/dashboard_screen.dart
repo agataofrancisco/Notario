@@ -280,9 +280,7 @@ class _DashboardScreenState extends State<DashboardScreen> {
           builder: (context, state) {
             final isCurrentDay = state is TaskDayLoaded &&
                 DateUtils.isSameDay(state.date, _selectedDate);
-            final allTasks = isCurrentDay && state is TaskDayLoaded
-                ? state.tasks
-                : const <Task>[];
+            final allTasks = isCurrentDay ? state.tasks : const <Task>[];
             final visibleTasks = allTasks.where((t) => !t.isCancelada).toList();
             final completedTasks =
                 allTasks.where((t) => t.isConcluida || t.isPulada).toList();
@@ -397,7 +395,7 @@ class _DashboardScreenState extends State<DashboardScreen> {
                         ),
                       ),
                     ),
-                    if (isCurrentDay && state is TaskDayLoaded && state.guidance.planComplete)
+                    if (isCurrentDay && state.guidance.planComplete)
                       SliverToBoxAdapter(
                         child: _buildGuidanceCard(context, state.guidance),
                       ),

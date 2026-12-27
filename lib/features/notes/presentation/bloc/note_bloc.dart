@@ -123,17 +123,8 @@ class NoteBloc extends Bloc<NoteEvent, NoteState> {
     try {
       await _repository.create(event.note);
 
-      // Agendar notificação se houver lembrete
-      if (event.note.lembrete != null) {
-        await _notificationService.scheduleNoteReminder(
-          noteId: event.note.id,
-          title: event.note.titulo,
-          content: event.note.conteudo,
-          reminderTime: event.note.lembrete!,
-        );
-      }
-
-      emit(const NoteOperationSuccess('Nota criada com sucesso!'));
+      final outcome = await _updateReminder(event.note);
+      emit(NoteOperationSuccess(outcome.appendTo('Nota criada com sucesso!')));
     } catch (e) {
       emit(NoteError('Erro ao criar nota: ${e.toString()}'));
     }
@@ -146,21 +137,28 @@ class NoteBloc extends Bloc<NoteEvent, NoteState> {
     try {
       await _repository.update(event.note);
 
-      // Cancelar notificação antiga e criar nova se necessário
-      await _notificationService.cancelNotification(event.note.id);
-      if (event.note.lembrete != null) {
-        await _notificationService.scheduleNoteReminder(
-          noteId: event.note.id,
-          title: event.note.titulo,
-          content: event.note.conteudo,
-          reminderTime: event.note.lembrete!,
-        );
-      }
-
-      emit(const NoteOperationSuccess('Nota atualizada com sucesso!'));
+      final outcome = await _updateReminder(event.note);
+      emit(NoteOperationSuccess(
+          outcome.appendTo('Nota atualizada com sucesso!')));
     } catch (e) {
       emit(NoteError('Erro ao atualizar nota: ${e.toString()}'));
     }
+  }
+
+  /// The note is already saved when this runs, so a reminder problem is
+  /// reported in the success message instead of failing the operation.
+  Future<ReminderOutcome> _updateReminder(Note note) async {
+    final reminder = note.lembrete;
+    if (reminder == null) {
+      await _notificationService.cancelNoteReminder(note.id);
+      return ReminderOutcome.none;
+    }
+    return _notificationService.scheduleNoteReminder(
+      noteId: note.id,
+      title: note.titulo,
+      content: note.conteudo,
+      reminderTime: reminder,
+    );
   }
 
   Future<void> _onDeleteRequested(
@@ -169,7 +167,7 @@ class NoteBloc extends Bloc<NoteEvent, NoteState> {
   ) async {
     try {
       await _repository.delete(event.noteId);
-      await _notificationService.cancelNotification(event.noteId);
+      await _notificationService.cancelNoteReminder(event.noteId);
       emit(const NoteOperationSuccess('Nota deletada com sucesso!'));
     } catch (e) {
       emit(NoteError('Erro ao deletar nota: ${e.toString()}'));

@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'package:flutter/foundation.dart';
 import 'package:uuid/uuid.dart';
+import '../../features/notes/data/repositories/note_repository.dart';
 import '../../features/tasks/data/repositories/task_repository.dart';
 import '../../features/tasks/domain/entities/task.dart';
 import '../repositories/task_firestore_repository.dart';
@@ -21,18 +22,21 @@ class SyncService {
       required TaskFirestoreRepository firestoreRepository,
       required GoogleCalendarService calendarService,
       required NotificationService notificationService,
-      required ProgressBackupService progressBackupService})
+      required ProgressBackupService progressBackupService,
+      NoteRepository? noteRepository})
       : _local = localRepository,
         _firestore = firestoreRepository,
         _calendar = calendarService,
         _notifications = notificationService,
-        _progressBackup = progressBackupService;
+        _progressBackup = progressBackupService,
+        _notes = noteRepository ?? NoteRepository();
 
   final TaskRepository _local;
   final TaskFirestoreRepository _firestore;
   final GoogleCalendarService _calendar;
   final NotificationService _notifications;
   final ProgressBackupService _progressBackup;
+  final NoteRepository _notes;
   final Map<String, Future<void>> _pendingSync = {};
   final Map<String, Future<void>> _pendingCache = {};
   bool _isSyncing = false;
@@ -103,13 +107,15 @@ class SyncService {
                     title: synced.titulo,
                     description: synced.descricao,
                     startTime: synced.dataInicio,
-                    durationMinutes: synced.duracaoMinutos)
+                    durationMinutes: synced.duracaoMinutos,
+                    reminderMinutes: synced.avisoAntesMinutos)
                 : await _calendar.updateEventFromTask(
                     eventId: synced.googleEventId!,
                     title: synced.titulo,
                     description: synced.descricao,
                     startTime: synced.dataInicio,
-                    durationMinutes: synced.duracaoMinutos);
+                    durationMinutes: synced.duracaoMinutos,
+                    reminderMinutes: synced.avisoAntesMinutos);
             if (event?.id != null) {
               synced = synced.copyWith(
                   googleEventId: event!.id, googleCalendarSynced: true);
@@ -160,8 +166,20 @@ class SyncService {
   /// Re-register OS reminders from durable records. This needs no network and
   /// is safe at every app launch because notifications use stable IDs.
   Future<void> restoreLocalNotifications(String userId) async {
-    for (final task in await _local.getFutureActive(userId)) {
-      await _schedule(task);
+    await _local.rollUnscheduledGoogleTasksToToday(userId);
+    // Farthest first: imported events beyond the window give up their alarms
+    // before the nearest ones need them.
+    final tasks = await _local.getFutureActive(userId);
+    for (final task in tasks.reversed) {
+      await _notifications.scheduleTaskNotifications(task);
+    }
+    for (final note in await _notes.getFutureReminders(userId)) {
+      await _notifications.scheduleNoteReminder(
+        noteId: note.id,
+        title: note.titulo,
+        content: note.conteudo,
+        reminderTime: note.lembrete!,
+      );
     }
   }
 
@@ -238,14 +256,15 @@ class SyncService {
           atualizadoEm: now,
           remoteType: 'google_calendar',
           googleCalendarSynced: true);
-      await _schedule(await _local.upsertImported(task));
+      await _notifications
+          .scheduleTaskNotifications(await _local.upsertImported(task));
     }
     final remoteTasks =
         await _calendar.getTasksForRange(startInclusive, endExclusive);
     for (final remote in remoteTasks) {
       if (remote.id == null) continue;
-      final due = GoogleTaskTimeMapper.plannedStart(remote.due);
-      if (due == null) continue;
+      final due = GoogleTaskTimeMapper.plannedStart(remote.due) ??
+          GoogleTaskTimeMapper.unscheduledStart(AppTimeZone.now());
       final description = toPlainText(remote.notes);
       final task = Task(
           id: const Uuid().v4(),
@@ -254,31 +273,17 @@ class SyncService {
           titulo: remote.title ?? 'Tarefa Google',
           descricao: description.isEmpty ? null : description,
           dataInicio: due,
-          dataFim: due.add(const Duration(minutes: 30)),
-          duracaoMinutos: 30,
+          dataFim: due.add(const Duration(
+              minutes: GoogleTaskTimeMapper.defaultDurationMinutes)),
+          duracaoMinutos: GoogleTaskTimeMapper.defaultDurationMinutes,
           prioridade: Prioridade.media,
           criadoEm: now,
           atualizadoEm: now,
           deadline: GoogleTaskTimeMapper.deadline(remote.due),
           remoteType: 'google_task',
           googleCalendarSynced: true);
-      await _schedule(await _local.upsertImported(task));
-    }
-  }
-
-  Future<void> _schedule(Task task) async {
-    // A platform alarm quota or permission failure must never invalidate the
-    // SQLite cache. The record remains available and will be retried at boot.
-    try {
-      await _notifications.scheduleTaskReminder(
-          taskId: task.id,
-          title: task.titulo,
-          startTime: task.dataInicio,
-          minutesBefore: task.avisoAntesMinutos);
-      await _notifications.scheduleTaskStartNotification(
-          taskId: task.id, title: task.titulo, startTime: task.dataInicio);
-    } catch (error) {
-      if (kDebugMode) debugPrint('Notification scheduling skipped: $error');
+      await _notifications
+          .scheduleTaskNotifications(await _local.upsertImported(task));
     }
   }
 }

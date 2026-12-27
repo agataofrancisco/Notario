@@ -7,6 +7,13 @@ import '../config/app_timezone.dart';
 class GoogleTaskTimeMapper {
   const GoogleTaskTimeMapper._();
 
+  static const defaultDurationMinutes = 60;
+
+  /// Google Tasks without a due date still need a deterministic local slot so
+  /// they can be cached, shown in the daily agenda and used by focus mode.
+  static DateTime unscheduledStart(DateTime day) =>
+      AppTimeZone.at(day, 9, 0).toUtc();
+
   static DateTime? plannedStart(String? rawDue) {
     final date = _civilDate(rawDue);
     if (date == null) return null;

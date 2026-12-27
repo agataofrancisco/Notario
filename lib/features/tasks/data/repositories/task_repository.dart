@@ -2,6 +2,7 @@ import '../../../tasks/domain/entities/task.dart';
 import '../../../../core/database/database_helper.dart';
 import '../../../../core/config/app_timezone.dart';
 import '../../../../core/config/app_config.dart';
+import '../../../../core/services/google_task_time_mapper.dart';
 import '../../../progress/data/progress_repository.dart';
 import 'package:sqflite/sqflite.dart';
 import 'dart:convert';
@@ -52,6 +53,11 @@ class TaskRepository {
 
   // Obter tarefas de um dia específico
   Future<List<Task>> getByDate(String userId, DateTime date) async {
+    final requestedDay = AppTimeZone.dayStartUtc(date);
+    final today = AppTimeZone.dayStartUtc(AppTimeZone.now());
+    if (requestedDay == today) {
+      await rollUnscheduledGoogleTasksToToday(userId);
+    }
     final db = await _dbHelper.database;
     final startOfDay = AppTimeZone.dayStartUtc(date);
     final endOfDay = AppTimeZone.dayEndUtc(date);
@@ -68,6 +74,50 @@ class TaskRepository {
     );
 
     return maps.map((map) => Task.fromMap(map)).toList();
+  }
+
+  /// An undated Google Task is a rolling inbox item. Keep pending items in the
+  /// current Luanda day without marking them for remote update: Google has no
+  /// schedule to change, while the local agenda must remain useful offline.
+  Future<void> rollUnscheduledGoogleTasksToToday(String userId) async {
+    final db = await _dbHelper.database;
+    final now = AppTimeZone.now();
+    final todayStart = AppTimeZone.dayStartUtc(now);
+    final todayEnd = AppTimeZone.dayEndUtc(now);
+    final localStart = GoogleTaskTimeMapper.unscheduledStart(now);
+    final rows = await db.query(
+      'tasks',
+      columns: ['id', 'duracao_minutos'],
+      where: '''user_id = ?
+          AND remote_type = ?
+          AND deadline IS NULL
+          AND estado IN (?, ?)
+          AND (data_inicio < ? OR data_inicio >= ?)''',
+      whereArgs: [
+        userId,
+        'google_task',
+        EstadoTarefa.pendente.toJson(),
+        EstadoTarefa.emExecucao.toJson(),
+        todayStart.toIso8601String(),
+        todayEnd.toIso8601String(),
+      ],
+    );
+    if (rows.isEmpty) return;
+    await db.transaction((txn) async {
+      for (final row in rows) {
+        final duration = row['duracao_minutos']! as int;
+        await txn.update(
+          'tasks',
+          {
+            'data_inicio': localStart.toIso8601String(),
+            'data_fim':
+                localStart.add(Duration(minutes: duration)).toIso8601String(),
+          },
+          where: 'id = ?',
+          whereArgs: [row['id']],
+        );
+      }
+    });
   }
 
   /// Reads a planning interval from SQLite. Dashboard calendar indicators must

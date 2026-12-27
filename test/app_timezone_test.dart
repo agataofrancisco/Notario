@@ -37,6 +37,14 @@ void main() {
     expect(GoogleTaskTimeMapper.deadline(null), isNull);
   });
 
+  test('an undated Google Task gets a one-hour local planning slot', () {
+    final day = DateTime(2026, 11, 17);
+
+    expect(GoogleTaskTimeMapper.unscheduledStart(day),
+        DateTime.utc(2026, 11, 17, 8));
+    expect(GoogleTaskTimeMapper.defaultDurationMinutes, 60);
+  });
+
   test('Google all-day events keep the civil date without consuming 24 hours',
       () {
     final timing = GoogleCalendarEventTiming.fromGoogle(

@@ -1,10 +1,13 @@
 import 'dart:async';
 
 import 'package:flutter_test/flutter_test.dart';
+import 'package:notario/core/config/app_timezone.dart';
 import 'package:notario/core/services/notification_service.dart';
 import 'package:notario/features/tasks/data/repositories/task_repository.dart';
 import 'package:notario/features/tasks/domain/entities/task.dart';
 import 'package:notario/features/tasks/presentation/bloc/execution_bloc.dart';
+
+import 'support/fake_notification_channel.dart';
 
 class _Repository extends TaskRepository {
   bool failStart = false;
@@ -19,11 +22,19 @@ class _Repository extends TaskRepository {
   }
 
   @override
-  Future<int> startFocusSession(String taskId) async => elapsed;
+  Future<int> startFocusSession(String taskId) async {
+    sessionRunning = true;
+    await sessionGate?.future;
+    return elapsed;
+  }
+
+  bool sessionRunning = false;
+  Completer<void>? sessionGate;
 
   @override
   Future<void> pauseFocusSession(String taskId, int elapsedSeconds) async {
     elapsed = elapsedSeconds;
+    sessionRunning = false;
   }
 
   @override
@@ -32,10 +43,19 @@ class _Repository extends TaskRepository {
     if (failCompletion) throw StateError('storage unavailable');
     await completionGate.future;
   }
+
+  @override
+  Future<void> skipTask(String id) async {}
+
+  @override
+  Future<void> cancelTask(String id) async {}
+
+  @override
+  Future<void> rescheduleTask(String id, DateTime newStart) async {}
 }
 
-Task _task() {
-  final now = DateTime.utc(2026, 1, 1, 9);
+Task _task({DateTime? start}) {
+  final now = start ?? DateTime.utc(2026, 1, 1, 9);
   return Task(
     id: 'task',
     userId: 'user',
@@ -53,8 +73,11 @@ void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
   late _Repository repository;
   late ExecutionBloc bloc;
+  late FakeNotificationChannel channel;
 
   setUp(() {
+    AppTimeZone.initialize();
+    channel = FakeNotificationChannel()..install();
     repository = _Repository();
     bloc = ExecutionBloc(
       repository: repository,
@@ -67,6 +90,7 @@ void main() {
       repository.completionGate.complete();
     }
     await bloc.close();
+    channel.uninstall();
   });
 
   Future<ExecutionState> dispatch(
@@ -124,5 +148,124 @@ void main() {
     await Future<void>.delayed(const Duration(milliseconds: 1200));
     expect(bloc.state, isA<ExecutionPausedState>());
     expect(bloc.state.elapsedSeconds, elapsed);
+  });
+
+  Future<void> startFocus([Task? task]) async {
+    await dispatch(
+        ExecutionStarted(task ?? _task()), (s) => s is ExecutionRunning);
+    await pumpEventQueue();
+  }
+
+  test('the timer only has notifications while it is running', () async {
+    repository.elapsed = 10 * 60;
+    await startFocus();
+    expect(channel.payloads, ['timer_end:task', 'timer_warn:task']);
+
+    await dispatch(ExecutionPaused(), (s) => s is ExecutionPausedState);
+    await pumpEventQueue();
+    expect(channel.payloads, isEmpty);
+
+    await dispatch(ExecutionResumed(), (s) => s is ExecutionRunning);
+    await pumpEventQueue();
+    final remaining = channel
+        .timeOf('timer_end:task')
+        .difference(DateTime.now())
+        .inSeconds;
+    expect(remaining, inInclusiveRange(20 * 60 - 5, 20 * 60));
+  });
+
+  test('with three minutes left only the end is announced', () async {
+    repository.elapsed = 27 * 60;
+    await startFocus();
+    expect(channel.payloads, ['timer_end:task']);
+  });
+
+  test('skipping, cancelling or completing leaves no notification', () async {
+    repository.completionGate.complete();
+    for (final event in [
+      ExecutionSkipped(),
+      ExecutionCancelled(),
+      ExecutionFinished(),
+    ]) {
+      await startFocus();
+      expect(channel.payloads, isNotEmpty);
+      bloc.add(event);
+      await pumpEventQueue();
+      expect(channel.payloads, isEmpty, reason: '$event');
+    }
+  });
+
+  test('rescheduling announces the new time at once', () async {
+    await startFocus();
+    final newStart = AppTimeZone.now().add(const Duration(days: 1));
+    await dispatch(
+        ExecutionRescheduled(newStart), (s) => s is ExecutionInitial);
+    await pumpEventQueue();
+    expect(channel.payloads, ['task:task', 'task_start:task']);
+    expect(channel.timeOf('task:task'),
+        sameInstantAs(newStart.subtract(const Duration(minutes: 10))));
+    expect(channel.timeOf('task_start:task'), sameInstantAs(newStart));
+  });
+
+  test('a notification failure does not block leaving focus mode', () async {
+    await startFocus();
+    channel.failing = true;
+    await dispatch(ExecutionSkipped(), (s) => s is ExecutionInitial);
+  });
+
+  test('leaving the screen cancels the timer notifications', () async {
+    await startFocus();
+    await bloc.close();
+    expect(channel.payloads, isEmpty);
+  });
+
+  test('the expiry alert is the only one visible', () async {
+    repository.elapsed = 30 * 60 - 1;
+    await startFocus();
+    expect(channel.payloads, ['timer_end:task']);
+    for (var i = 0; i < 100 && channel.shown.isEmpty; i++) {
+      await Future<void>.delayed(const Duration(milliseconds: 100));
+    }
+    expect(channel.scheduled, isEmpty);
+    expect(channel.shown, hasLength(1));
+  });
+
+  test('closing while the session starts leaves nothing running', () async {
+    repository.sessionGate = Completer<void>();
+    bloc.add(ExecutionStarted(_task()));
+    await pumpEventQueue();
+    final closing = bloc.close();
+    repository.sessionGate!.complete();
+    await closing;
+    await pumpEventQueue();
+    expect(repository.sessionRunning, isFalse);
+    expect(ExecutionBloc.isFocusOpen('task'), isFalse);
+    expect(channel.payloads, isEmpty);
+  });
+
+  test('closing while the session resumes leaves nothing running', () async {
+    await startFocus();
+    await dispatch(ExecutionPaused(), (s) => s is ExecutionPausedState);
+    repository.sessionGate = Completer<void>();
+    bloc.add(ExecutionResumed());
+    await pumpEventQueue();
+    final closing = bloc.close();
+    repository.sessionGate!.complete();
+    await closing;
+    await pumpEventQueue();
+    expect(repository.sessionRunning, isFalse);
+    expect(channel.payloads, isEmpty);
+  });
+
+  test('two open focus screens are tracked separately', () async {
+    await startFocus();
+    final other = ExecutionBloc(
+      repository: _Repository(),
+      notificationService: NotificationService(),
+    )..add(ExecutionStarted(_task().copyWith(id: 'other')));
+    await other.stream.firstWhere((s) => s is ExecutionRunning);
+    await other.close();
+    expect(ExecutionBloc.isFocusOpen('other'), isFalse);
+    expect(ExecutionBloc.isFocusOpen('task'), isTrue);
   });
 }

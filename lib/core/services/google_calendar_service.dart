@@ -272,6 +272,8 @@ class GoogleCalendarService {
     try {
       final tasksApi = google_tasks.TasksApi(client);
       final result = <google_tasks.Task>[];
+      final unscheduledStart =
+          GoogleTaskTimeMapper.unscheduledStart(AppTimeZone.now());
       String? listPageToken;
       do {
         final lists = await tasksApi.tasklists
@@ -295,10 +297,9 @@ class GoogleCalendarService {
                 )
                 .timeout(_requestTimeout);
             for (final task in tasks.items ?? const []) {
-              final rawDue = task.due ?? '';
-              final due = GoogleTaskTimeMapper.plannedStart(rawDue);
-              if (due != null &&
-                  !due.isBefore(startInclusive.toUtc()) &&
+              final due = GoogleTaskTimeMapper.plannedStart(task.due) ??
+                  unscheduledStart;
+              if (!due.isBefore(startInclusive.toUtc()) &&
                   due.isBefore(endExclusive.toUtc())) {
                 result.add(task);
               }
@@ -390,37 +391,58 @@ class GoogleCalendarService {
     return totalMinutes;
   }
 
+  /// The Calendar event for a task: always in Luanda time and with the same
+  /// reminder the person chose in the app. Zero means no reminder at all,
+  /// not even the calendar's defaults.
+  @visibleForTesting
+  static calendar.Event buildTaskEvent({
+    required String title,
+    required String? description,
+    required DateTime startTime,
+    required int durationMinutes,
+    required int reminderMinutes,
+  }) {
+    final endTime = startTime.add(Duration(minutes: durationMinutes));
+    return calendar.Event()
+      ..summary = title
+      ..description = description ?? ''
+      ..start = calendar.EventDateTime(
+        dateTime: startTime.toUtc(),
+        timeZone: AppTimeZone.id,
+      )
+      ..end = calendar.EventDateTime(
+        dateTime: endTime.toUtc(),
+        timeZone: AppTimeZone.id,
+      )
+      ..reminders = (calendar.EventReminders()
+        ..useDefault = false
+        ..overrides = [
+          if (reminderMinutes > 0)
+            calendar.EventReminder()
+              ..method = 'popup'
+              ..minutes = reminderMinutes,
+        ]);
+  }
+
   /// Criar evento no Google Calendar a partir de uma tarefa
   Future<calendar.Event?> createEventFromTask({
     required String title,
     required String? description,
     required DateTime startTime,
     required int durationMinutes,
+    required int reminderMinutes,
   }) async {
     try {
       await _ensureWriteAccess();
       if (_calendarApi == null) await initialize();
 
-      final endTime = startTime.add(Duration(minutes: durationMinutes));
-
-      final event = calendar.Event()
-        ..summary = title
-        ..description = description ?? ''
-        ..start = calendar.EventDateTime(
-          dateTime: startTime.toUtc(),
-          timeZone: AppTimeZone.id,
-        )
-        ..end = calendar.EventDateTime(
-          dateTime: endTime.toUtc(),
-          timeZone: AppTimeZone.id,
-        )
-        ..reminders = (calendar.EventReminders()
-          ..useDefault = false
-          ..overrides = [
-            calendar.EventReminder()
-              ..method = 'popup'
-              ..minutes = 15,
-          ]);
+      final event = buildTaskEvent(
+        title: title,
+        description: description,
+        startTime: startTime,
+        durationMinutes: durationMinutes,
+        reminderMinutes: reminderMinutes,
+      );
 
       final created = await _calendarApi!.events
           .insert(event, 'primary')
@@ -463,24 +485,19 @@ class GoogleCalendarService {
     required String? description,
     required DateTime startTime,
     required int durationMinutes,
+    required int reminderMinutes,
   }) async {
     try {
       await _ensureWriteAccess();
       if (_calendarApi == null) await initialize();
 
-      final endTime = startTime.add(Duration(minutes: durationMinutes));
-
-      final event = calendar.Event()
-        ..summary = title
-        ..description = description ?? ''
-        ..start = calendar.EventDateTime(
-          dateTime: startTime.toUtc(),
-          timeZone: AppTimeZone.id,
-        )
-        ..end = calendar.EventDateTime(
-          dateTime: endTime.toUtc(),
-          timeZone: AppTimeZone.id,
-        );
+      final event = buildTaskEvent(
+        title: title,
+        description: description,
+        startTime: startTime,
+        durationMinutes: durationMinutes,
+        reminderMinutes: reminderMinutes,
+      );
 
       return await _calendarApi!.events
           .update(event, 'primary', eventId)
@@ -508,6 +525,7 @@ class GoogleCalendarService {
     required String? description,
     required DateTime startTime,
     required int durationMinutes,
+    required int reminderMinutes,
   }) async {
     return updateEvent(
       eventId: eventId,
@@ -515,6 +533,7 @@ class GoogleCalendarService {
       description: description,
       startTime: startTime,
       durationMinutes: durationMinutes,
+      reminderMinutes: reminderMinutes,
     );
   }
 

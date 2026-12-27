@@ -1,4 +1,5 @@
 import 'package:equatable/equatable.dart';
+import '../../../../core/config/app_timezone.dart';
 
 /// Entidade de Nota
 class Note extends Equatable {
@@ -91,10 +92,10 @@ class Note extends Equatable {
       'user_id': userId,
       'titulo': titulo,
       'conteudo': conteudo,
-      'data_lembrete': lembrete?.toIso8601String(),
+      'data_lembrete': lembrete?.toUtc().toIso8601String(),
       'notificacao_enviada': notificacaoEnviada ? 1 : 0,
-      'criado_em': criadoEm.toIso8601String(),
-      'atualizado_em': atualizadoEm.toIso8601String(),
+      'criado_em': criadoEm.toUtc().toIso8601String(),
+      'atualizado_em': atualizadoEm.toUtc().toIso8601String(),
     };
   }
 
@@ -106,12 +107,12 @@ class Note extends Equatable {
       titulo: map['titulo'] as String,
       conteudo: map['conteudo'] as String,
       lembrete: map['data_lembrete'] != null || map['lembrete'] != null
-          ? DateTime.parse((map['data_lembrete'] ?? map['lembrete']) as String)
+          ? AppTimeZone.parseStored((map['data_lembrete'] ?? map['lembrete']) as String)
           : null,
       notificacaoEnviada: (map['notificacao_enviada'] as int? ?? 0) == 1 ||
           (map['notificacaoEnviada'] == true),
-      criadoEm: DateTime.parse((map['criado_em'] ?? map['criadoEm']) as String),
-      atualizadoEm: DateTime.parse(
+      criadoEm: AppTimeZone.parseStored((map['criado_em'] ?? map['criadoEm']) as String),
+      atualizadoEm: AppTimeZone.parseStored(
           (map['atualizado_em'] ?? map['atualizadoEm']) as String),
     );
   }

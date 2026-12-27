@@ -16,6 +16,7 @@ import 'package:notario/features/tasks/domain/entities/task.dart';
 import 'package:sqflite_common_ffi/sqflite_ffi.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:googleapis/calendar/v3.dart' as calendar_api;
+import 'package:googleapis/tasks/v1.dart' as tasks_api;
 
 class _FakeFirebaseAuth implements FirebaseAuth {
   @override
@@ -44,9 +45,26 @@ class _FakeCalendarService extends GoogleCalendarService {
   final deletedEventIds = <String>[];
   int createCalls = 0;
   int updateCalls = 0;
+  final remoteTasks = <tasks_api.Task>[];
+  final completedTaskIds = <String>[];
 
   @override
   Future<bool> get isConnected async => connected;
+
+  @override
+  Future<List<calendar_api.Event>> getEventsForRange(
+          DateTime startInclusive, DateTime endExclusive) async =>
+      const [];
+
+  @override
+  Future<List<tasks_api.Task>> getTasksForRange(
+          DateTime startInclusive, DateTime endExclusive) async =>
+      remoteTasks;
+
+  @override
+  Future<void> completeGoogleTask(String taskId) async {
+    completedTaskIds.add(taskId);
+  }
 
   @override
   Future<void> deleteEvent(String eventId) async {
@@ -61,6 +79,7 @@ class _FakeCalendarService extends GoogleCalendarService {
     required String? description,
     required DateTime startTime,
     required int durationMinutes,
+    required int reminderMinutes,
   }) async {
     createCalls++;
     final error = createError;
@@ -75,6 +94,7 @@ class _FakeCalendarService extends GoogleCalendarService {
     required String? description,
     required DateTime startTime,
     required int durationMinutes,
+    required int reminderMinutes,
   }) async {
     updateCalls++;
     final error = updateError;
@@ -274,6 +294,92 @@ void main() {
     expect(refreshed.id, first.id);
     expect(refreshed.titulo, 'Updated title');
     expect(refreshed.syncStatus, SyncStatus.synced);
+  });
+
+  test('an undated Google Task is cached today with a one-hour duration',
+      () async {
+    SharedPreferences.setMockInitialValues({});
+    final preferences = await SharedPreferences.getInstance();
+    final auth = AuthService(auth: _FakeFirebaseAuth());
+    final calendar = _FakeCalendarService(
+      authService: auth,
+      preferences: preferences,
+    )..remoteTasks.add(tasks_api.Task()
+      ..id = 'google-task-undated'
+      ..title = 'Inbox task');
+    final sync = SyncService(
+      localRepository: repository,
+      firestoreRepository:
+          TaskFirestoreRepository(firestore: _FakeFirebaseFirestore()),
+      calendarService: calendar,
+      notificationService: NotificationService(),
+      progressBackupService: ProgressBackupService(
+        repository: ProgressRepository(databaseHelper: databaseHelper),
+        authService: auth,
+      ),
+    );
+
+    await sync.importGoogleDay('user-1', AppTimeZone.now());
+
+    final tasks = await repository.getByDate('user-1', AppTimeZone.now());
+    final imported = tasks
+        .singleWhere((task) => task.googleEventId == 'google-task-undated');
+    expect(imported.remoteType, 'google_task');
+    expect(imported.duracaoMinutos, 60);
+    expect(imported.dataFim.difference(imported.dataInicio),
+        const Duration(hours: 1));
+  });
+
+  test('an undated pending Google Task remains visible today offline',
+      () async {
+    final yesterday = AppTimeZone.now().subtract(const Duration(days: 1));
+    await repository.upsertImported(makeTask(
+      id: 'old-undated-task',
+      googleId: 'google-task-old',
+      remoteType: 'google_task',
+      start: AppTimeZone.at(yesterday, 9, 0),
+    ));
+
+    final tasks = await repository.getByDate('user-1', AppTimeZone.now());
+
+    expect(
+        tasks.map((task) => task.googleEventId), contains('google-task-old'));
+    expect(
+      AppTimeZone.inAppZone(tasks.single.dataInicio).day,
+      AppTimeZone.now().day,
+    );
+  });
+
+  test('completing an imported Google Task updates Google on sync', () async {
+    SharedPreferences.setMockInitialValues({});
+    final preferences = await SharedPreferences.getInstance();
+    final auth = AuthService(auth: _FakeFirebaseAuth());
+    final calendar = _FakeCalendarService(
+      authService: auth,
+      preferences: preferences,
+    );
+    final sync = SyncService(
+      localRepository: repository,
+      firestoreRepository:
+          TaskFirestoreRepository(firestore: _FakeFirebaseFirestore()),
+      calendarService: calendar,
+      notificationService: NotificationService(),
+      progressBackupService: ProgressBackupService(
+        repository: ProgressRepository(databaseHelper: databaseHelper),
+        authService: auth,
+      ),
+    );
+    final task = await repository.upsertImported(makeTask(
+      id: 'google-task-local-row',
+      googleId: 'google-task-complete',
+      remoteType: 'google_task',
+    ));
+
+    await repository.completeTask(task.id, 12);
+    await sync.syncUser('user-1');
+
+    expect(calendar.completedTaskIds, ['google-task-complete']);
+    expect((await repository.getById(task.id))?.syncStatus, SyncStatus.synced);
   });
 
   test('new work is committed to SQLite as pending before any sync attempt',
