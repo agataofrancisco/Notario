@@ -70,7 +70,8 @@ class _AgendaRepository extends TaskRepository {
   }
 
   @override
-  Future<List<Task>> getByUserId(String userId) async => tasks;
+  Future<List<Task>> getGuidanceTasks(String userId, DateTime now) async =>
+      tasks;
 }
 
 void main() {

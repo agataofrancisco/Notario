@@ -51,6 +51,26 @@ class TaskRepository {
     return maps.map((map) => Task.fromMap(map)).toList();
   }
 
+  /// The tasks daily guidance looks at: today's, and open ones with a
+  /// deadline. Google events never become suggestions.
+  Future<List<Task>> getGuidanceTasks(String userId, DateTime now) async {
+    final db = await _dbHelper.database;
+    final rows = await db.query(
+      'tasks',
+      where: '''user_id = ? AND (
+          (data_inicio >= ? AND data_inicio < ?)
+          OR (estado = ? AND deadline IS NOT NULL AND remote_type != ?))''',
+      whereArgs: [
+        userId,
+        AppTimeZone.dayStartUtc(now).toIso8601String(),
+        AppTimeZone.dayEndUtc(now).toIso8601String(),
+        EstadoTarefa.pendente.toJson(),
+        'google_calendar',
+      ],
+    );
+    return rows.map(Task.fromMap).toList();
+  }
+
   // Obter tarefas de um dia específico
   Future<List<Task>> getByDate(String userId, DateTime date) async {
     final requestedDay = AppTimeZone.dayStartUtc(date);

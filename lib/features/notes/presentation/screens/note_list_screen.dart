@@ -72,11 +72,8 @@ class _NoteListViewState extends State<NoteListView> {
         }
       },
       child: BlocBuilder<NoteBloc, NoteState>(
+        buildWhen: (_, state) => state is NoteLoaded || state is NoteError,
         builder: (context, state) {
-          if (state is NoteLoading) {
-            return const Center(child: CircularProgressIndicator());
-          }
-
           if (state is NoteError) {
             return AppFeedbackState(
               icon: Icons.cloud_off_outlined,
@@ -88,7 +85,10 @@ class _NoteListViewState extends State<NoteListView> {
             );
           }
 
-          if (state is NoteLoaded) {
+          final auth = context.read<AuthBloc>().state;
+          final userId = auth is AuthAuthenticated ? auth.user.uid : null;
+          if (state is NoteLoaded &&
+              state.notes.every((note) => note.userId == userId)) {
             if (state.notes.isEmpty) {
               return const AppFeedbackState(
                 icon: Icons.sticky_note_2_outlined,
@@ -132,7 +132,7 @@ class _NoteListViewState extends State<NoteListView> {
             );
           }
 
-          return const Center(child: Text('Carregando...'));
+          return const AppDelayedLoading();
         },
       ),
     );

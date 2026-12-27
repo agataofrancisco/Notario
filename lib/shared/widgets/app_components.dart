@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 import '../theme/app_theme.dart';
 
@@ -163,4 +165,41 @@ class AppFeedbackState extends StatelessWidget {
       ),
     );
   }
+}
+
+/// A spinner that only appears if the wait is long enough to be noticed.
+/// Reading from the device is usually faster, and a circle that comes and
+/// goes in that time looks like a flicker.
+class AppDelayedLoading extends StatefulWidget {
+  final String? semanticsLabel;
+
+  const AppDelayedLoading({super.key, this.semanticsLabel});
+
+  @override
+  State<AppDelayedLoading> createState() => _AppDelayedLoadingState();
+}
+
+class _AppDelayedLoadingState extends State<AppDelayedLoading> {
+  bool _visible = false;
+  late final Timer _timer;
+
+  @override
+  void initState() {
+    super.initState();
+    _timer = Timer(const Duration(milliseconds: 300),
+        () => setState(() => _visible = true));
+  }
+
+  @override
+  void dispose() {
+    _timer.cancel();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) => Center(
+        child: _visible
+            ? CircularProgressIndicator(semanticsLabel: widget.semanticsLabel)
+            : null,
+      );
 }

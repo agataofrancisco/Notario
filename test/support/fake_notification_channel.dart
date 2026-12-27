@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:notario/core/config/app_timezone.dart';
@@ -25,6 +27,14 @@ class FakeNotificationChannel {
 
   /// Payload of the notification that launched the app, if any.
   String? launchPayload;
+
+  /// Holds back the launch details until completed.
+  Completer<void>? launchGate;
+
+  bool failInitialization = false;
+
+  /// Whether the last initialization registered the button callback.
+  bool buttonsRegistered = false;
 
   void install() {
     SharedPreferences.setMockInitialValues({});
@@ -56,12 +66,17 @@ class FakeNotificationChannel {
     calls.add(call.method);
     switch (call.method) {
       case 'initialize':
+        if (failInitialization) throw PlatformException(code: 'unavailable');
+        buttonsRegistered =
+            (call.arguments as Map).containsKey('callback_handle');
+        return true;
       case 'requestNotificationsPermission':
         return true;
       case 'requestExactAlarmsPermission':
         exactAlarmRequests++;
         return true;
       case 'getNotificationAppLaunchDetails':
+        await launchGate?.future;
         return {
           'notificationLaunchedApp': launchPayload != null,
           'notificationResponse': {

@@ -317,10 +317,10 @@ class TaskBloc extends Bloc<TaskEvent, TaskState> {
     emit(TaskLoading());
     try {
       final dayTasks = await _repository.getByDate(event.userId, event.date);
-      final userTasks = await _repository.getByUserId(event.userId);
+      final now = AppTimeZone.now();
       final guidance = _guidanceService.evaluate(
-        now: AppTimeZone.now(),
-        tasks: userTasks,
+        now: now,
+        tasks: await _repository.getGuidanceTasks(event.userId, now),
       );
       emit(TaskDayLoaded(dayTasks, event.date, guidance));
     } catch (e) {

@@ -13,24 +13,28 @@ void main() async {
   WidgetsFlutterBinding.ensureInitialized();
   AppTimeZone.initialize();
 
-  // Inicializar Firebase
-  await Firebase.initializeApp(
-    options: DefaultFirebaseOptions.currentPlatform,
-  );
-
-  // Inicializar formatação de datas
-  await initializeDateFormatting('pt_PT', null);
-
-  // Inicializar SharedPreferences
-  final prefs = await SharedPreferences.getInstance();
-
-  // Configurar injeção de dependências
-  await configureDependencies();
-
-  // Inicializar Notificações
-  await NotificationService()
-      .initialize(onBackgroundAction: onFocusNotificationAction);
+  // Started before the first frame but never waited for: a permission dialog
+  // must not hold back the first screen.
+  final notifications = NotificationService();
+  // A failure here is retried when the permissions are requested.
+  notifications.initialize(onBackgroundAction: onFocusNotificationAction)
+      .ignore();
   listenForFocusActions();
 
+  final (_, _, prefs, _) = await (
+    Firebase.initializeApp(options: DefaultFirebaseOptions.currentPlatform),
+    initializeDateFormatting('pt_PT', null),
+    SharedPreferences.getInstance(),
+    configureDependencies(),
+  ).wait;
+
   runApp(NotarioApp(prefs: prefs));
+
+  WidgetsBinding.instance.addPostFrameCallback((_) async {
+    try {
+      await notifications.requestPermissions();
+    } catch (error) {
+      debugPrint('Notifications unavailable: $error');
+    }
+  });
 }

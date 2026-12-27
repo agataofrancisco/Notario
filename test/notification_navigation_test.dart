@@ -80,6 +80,14 @@ void main() {
   late AuthBloc auth;
   final navigatorKey = GlobalKey<NavigatorState>();
 
+  // Shared by the whole app, so it is prepared outside any test's clock.
+  setUpAll(() async {
+    TestWidgetsFlutterBinding.ensureInitialized();
+    final setup = FakeNotificationChannel()..install();
+    await NotificationService().initialize();
+    setup.uninstall();
+  });
+
   Task task({
     EstadoTarefa state = EstadoTarefa.pendente,
     String userId = 'user-1',
@@ -218,7 +226,6 @@ void main() {
   testWidgets('a tap is kept until someone takes it', (tester) async {
     await pumpApp(tester);
     final service = NotificationService();
-    await service.initialize();
     var taps = 0;
     service.setOnTap(() => taps++);
     await channel.tap('note:n1');

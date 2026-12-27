@@ -290,7 +290,11 @@ class _DashboardScreenState extends State<DashboardScreen>
       ),
       bottomNavigationBar: NavigationBar(
         selectedIndex: _currentIndex,
-        onDestinationSelected: (index) => setState(() => _currentIndex = index),
+        onDestinationSelected: (index) {
+          if (index == _currentIndex) return;
+          setState(() => _currentIndex = index);
+          if (index == 0) _loadTasksForSelectedDate();
+        },
         destinations: const [
           NavigationDestination(
               icon: Icon(Icons.checklist_outlined),
@@ -322,9 +326,19 @@ class _DashboardScreenState extends State<DashboardScreen>
       child: RefreshIndicator(
         onRefresh: () async => _loadTasksForSelectedDate(),
         child: BlocBuilder<TaskBloc, TaskState>(
+          // Other operations share this bloc; the day stays as it is until
+          // it has been read again.
+          buildWhen: (_, state) =>
+              state is TaskDayLoaded || state is TaskError,
           builder: (context, state) {
+            final authState = context.read<AuthBloc>().state;
+            final userId =
+                authState is AuthAuthenticated ? authState.user.uid : null;
+            // Never another day's tasks, nor those of whoever used the app
+            // before.
             final isCurrentDay = state is TaskDayLoaded &&
-                DateUtils.isSameDay(state.date, _selectedDate);
+                DateUtils.isSameDay(state.date, _selectedDate) &&
+                state.tasks.every((task) => task.userId == userId);
             final allTasks = isCurrentDay ? state.tasks : const <Task>[];
             final visibleTasks = allTasks.where((t) => !t.isCancelada).toList();
             final completedTasks =
@@ -332,9 +346,6 @@ class _DashboardScreenState extends State<DashboardScreen>
             final stats = _DashboardStats.fromTasks(
               allTasks,
             );
-            final authState = context.read<AuthBloc>().state;
-            final userId =
-                authState is AuthAuthenticated ? authState.user.uid : null;
             final activityRows = <_AgendaRow>[];
             for (final task in visibleTasks) {
               activityRows.add(_AgendaRow(
@@ -378,13 +389,14 @@ class _DashboardScreenState extends State<DashboardScreen>
                         onChangeDate: (date) {
                           if (DateUtils.isSameDay(_selectedDate, date)) return;
                           setState(() => _selectedDate = date);
+                          _loadTasksForSelectedDate();
                           _dateLoadDebounce?.cancel();
                           _dateLoadDebounce = Timer(
                             const Duration(milliseconds: 150),
                             () {
-                              if (!mounted) return;
-                              _loadTasksForSelectedDate();
-                              unawaited(_importSelectedDayIfNeeded());
+                              if (mounted) {
+                                unawaited(_importSelectedDayIfNeeded());
+                              }
                             },
                           );
                         },
@@ -501,13 +513,10 @@ class _DashboardScreenState extends State<DashboardScreen>
                           ),
                         ),
                       ),
-                    if (state is TaskInitial || state is TaskLoading ||
-                        (state is TaskDayLoaded && !isCurrentDay))
+                    if (!isCurrentDay && state is! TaskError)
                       const SliverFillRemaining(
-                        child: Center(
-                          child: CircularProgressIndicator(
-                            semanticsLabel: 'A carregar atividades do dia',
-                          ),
+                        child: AppDelayedLoading(
+                          semanticsLabel: 'A carregar atividades do dia',
                         ),
                       )
                     else if (state is TaskError)

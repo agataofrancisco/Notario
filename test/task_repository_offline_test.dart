@@ -669,4 +669,33 @@ void main() {
     expect(await repository.upsertImportedAll([event]), isEmpty);
     expect((await repository.getById(saved.id))!.isConcluida, isTrue);
   });
+
+  test('guidance reads today and open deadlines, not the whole history',
+      () async {
+    final now = AppTimeZone.now();
+    final past = now.subtract(const Duration(days: 40));
+    Task at(String id, DateTime start,
+            {DateTime? deadline,
+            EstadoTarefa status = EstadoTarefa.pendente,
+            String remoteType = 'local'}) =>
+        makeTask(
+                id: id,
+                start: start,
+                status: status,
+                remoteType: remoteType,
+                googleId: remoteType == 'local' ? null : id)
+            .copyWith(deadline: deadline);
+    for (final task in [
+      at('today', now),
+      at('overdue', past, deadline: past),
+      at('old', past),
+      at('old-done', past, deadline: past, status: EstadoTarefa.concluida),
+      at('event', past, deadline: past, remoteType: 'google_calendar'),
+    ]) {
+      await repository.create(task);
+    }
+    final found = await repository.getGuidanceTasks('user-1', now);
+    expect(found.map((t) => t.id).toSet(), {'today', 'overdue'});
+    expect(await repository.getGuidanceTasks('user-2', now), isEmpty);
+  });
 }

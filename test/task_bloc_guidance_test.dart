@@ -17,7 +17,8 @@ class _MemoryTaskRepository extends TaskRepository {
       .toList();
 
   @override
-  Future<List<Task>> getByUserId(String userId) async => tasks;
+  Future<List<Task>> getGuidanceTasks(String userId, DateTime now) async =>
+      tasks;
 
   @override
   Future<void> completeTask(String id, int actualMinutes) async {

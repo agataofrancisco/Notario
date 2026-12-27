@@ -55,10 +55,9 @@ class _TaskListScreenState extends State<TaskListScreen> {
             }
           }
         },
+        // The dashboard behind uses the same bloc.
+        buildWhen: (_, state) => state is TaskLoaded || state is TaskError,
         builder: (context, state) {
-          if (state is TaskLoading || state is TaskInitial) {
-            return const Center(child: CircularProgressIndicator());
-          }
           if (state is TaskError) {
             return AppFeedbackState(
               icon: Icons.cloud_off_outlined,
@@ -76,7 +75,10 @@ class _TaskListScreenState extends State<TaskListScreen> {
               },
             );
           }
-          if (state is TaskLoaded) {
+          final auth = context.read<AuthBloc>().state;
+          final userId = auth is AuthAuthenticated ? auth.user.uid : null;
+          if (state is TaskLoaded &&
+              state.tasks.every((task) => task.userId == userId)) {
             if (state.tasks.isEmpty) {
               return const AppFeedbackState(
                 icon: Icons.checklist_outlined,
@@ -120,8 +122,7 @@ class _TaskListScreenState extends State<TaskListScreen> {
               ),
             );
           }
-          // Caso o estado não seja TaskLoaded, mas também não seja loading/initial
-          return const Center(child: Text('Carregando tarefas...'));
+          return const AppDelayedLoading();
         },
       ),
       floatingActionButton: FloatingActionButton.extended(

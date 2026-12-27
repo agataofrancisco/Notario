@@ -1,5 +1,8 @@
+import 'dart:async';
+
 import 'package:firebase_auth/firebase_auth.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:intl/date_symbol_data_local.dart';
 import 'package:notario/app.dart';
@@ -10,6 +13,7 @@ import 'package:notario/features/auth/presentation/bloc/auth_bloc.dart';
 import 'package:notario/features/auth/presentation/bloc/auth_event.dart';
 import 'package:notario/features/auth/presentation/bloc/auth_state.dart';
 import 'package:notario/features/tasks/presentation/screens/task_list_screen.dart';
+import 'package:notario/focus_notification_actions.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 import 'support/fake_notification_channel.dart';
@@ -52,10 +56,20 @@ void main() {
       ..install();
     addTearDown(channel.uninstall);
 
-    await NotificationService().initialize();
-    expect(channel.exactAlarmRequests, 1);
+    // A first failure is retried without losing the notification buttons.
+    channel.failInitialization = true;
+    await expectLater(
+        NotificationService()
+            .initialize(onBackgroundAction: onFocusNotificationAction),
+        throwsA(isA<PlatformException>()));
+    channel.failInitialization = false;
+
+    // Android answers late: the app is already on screen by then.
+    channel.launchGate = Completer<void>();
+    channel.calls.clear();
+    final reading = NotificationService().initialize();
+    final sameReading = NotificationService().initialize();
     final prefs = await SharedPreferences.getInstance();
-    expect(prefs.getBool('exact_alarms_permission_asked_v1'), isTrue);
 
     await tester.pumpWidget(
         NotarioApp(prefs: prefs, authService: _AuthService()));
@@ -65,8 +79,23 @@ void main() {
       final error = tester.takeException();
       expect(error, anyOf(isNull, isA<FirebaseException>()));
     }
+    expect(find.byType(TaskListScreen), findsNothing);
+    expect(channel.calls.where((c) => c == 'initialize'), hasLength(1));
+    expect(channel.buttonsRegistered, isTrue);
+    expect(channel.calls, isNot(contains('requestNotificationsPermission')));
+
+    channel.launchGate!.complete();
+    await Future.wait([reading, sameReading]);
+    for (var i = 0; i < 6; i++) {
+      await tester.pump(const Duration(milliseconds: 200));
+      tester.takeException();
+    }
     expect(find.byType(TaskListScreen), findsOneWidget);
     expect(NotificationService().takePendingPayload(), isNull);
+
+    await NotificationService().requestPermissions();
+    await NotificationService().requestPermissions();
+    expect(channel.exactAlarmRequests, 1);
     await tester.pumpWidget(const SizedBox());
     // Disposing that dashboard fails for the same reason.
     expect(tester.takeException(), anyOf(isNull, isA<TypeError>()));

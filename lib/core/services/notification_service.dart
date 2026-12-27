@@ -79,55 +79,54 @@ class NotificationService {
     return hash;
   }
 
-  /// Inicializar serviço de notificações
+  /// Prepares the plugin, without asking the person for anything. Everyone
+  /// who needs it can call this; only the first call does the work.
   ///
   /// [onBackgroundAction] receives notification buttons. With [background]
-  /// there is no screen, so permissions and launch details are skipped.
+  /// there is no screen, so launch details are skipped.
   Future<void> initialize({
     DidReceiveBackgroundNotificationResponseCallback? onBackgroundAction,
     bool background = false,
-  }) async {
-    if (_initialized) return;
+  }) {
+    // Remembered, so that a second attempt after a failure keeps it.
+    _onBackgroundAction ??= onBackgroundAction;
+    return _initialization ??=
+        _initialize(background).onError<Object>((error, stackTrace) {
+      _initialization = null;
+      Error.throwWithStackTrace(error, stackTrace);
+    });
+  }
 
-    // Inicializar timezone
+  Future<void>? _initialization;
+  DidReceiveBackgroundNotificationResponseCallback? _onBackgroundAction;
+
+  Future<void> _initialize(bool background) async {
     AppTimeZone.initialize();
 
-    // Configurações Android
-    const androidSettings =
-        AndroidInitializationSettings('@mipmap/ic_launcher');
-
-    // Configurações iOS
-    const iosSettings = DarwinInitializationSettings(
-      requestAlertPermission: true,
-      requestBadgePermission: true,
-      requestSoundPermission: true,
-    );
-
     const initSettings = InitializationSettings(
-      android: androidSettings,
-      iOS: iosSettings,
+      android: AndroidInitializationSettings('@mipmap/ic_launcher'),
+      // Asked for in requestPermissions, once there is something on screen.
+      iOS: DarwinInitializationSettings(
+        requestAlertPermission: false,
+        requestBadgePermission: false,
+        requestSoundPermission: false,
+      ),
     );
 
     await _notifications.initialize(
       initSettings,
       onDidReceiveNotificationResponse: _onNotificationTapped,
-      onDidReceiveBackgroundNotificationResponse: onBackgroundAction,
+      onDidReceiveBackgroundNotificationResponse: _onBackgroundAction,
     );
-    if (background) {
-      _initialized = true;
-      return;
-    }
-
-    // Solicitar permissões no Android 13+ (API 33+)
-    await _requestPermissions();
+    _initialized = true;
+    if (background) return;
 
     // A tap that launched the app never reaches the response callback.
     final launch = await _notifications.getNotificationAppLaunchDetails();
     if (launch?.didNotificationLaunchApp ?? false) {
       _pendingPayload = launch!.notificationResponse?.payload;
+      _onTap?.call();
     }
-
-    _initialized = true;
   }
 
   /// Verifica se as notificações estão habilitadas no sistema (Android 13+)
@@ -139,7 +138,8 @@ class NotificationService {
   }
 
   /// Solicitar permissões necessárias
-  Future<void> _requestPermissions() async {
+  Future<void> requestPermissions() async {
+    await initialize();
     // Android 13+ requer permissão explícita para notificações
     final androidPlugin = _notifications.resolvePlatformSpecificImplementation<
         AndroidFlutterLocalNotificationsPlugin>();
@@ -157,7 +157,6 @@ class NotificationService {
       }
     }
 
-    // iOS - permissões já solicitadas na inicialização
     final iosPlugin = _notifications.resolvePlatformSpecificImplementation<
         IOSFlutterLocalNotificationsPlugin>();
 
@@ -613,22 +612,6 @@ class NotificationService {
   /// Cancelar todas as notificações
   Future<void> cancelAllNotifications() =>
       _guarded('cancel all', _notifications.cancelAll);
-
-  /// Solicitar permissões (iOS)
-  Future<bool> requestPermissions() async {
-    if (!_initialized) await initialize();
-
-    final result = await _notifications
-        .resolvePlatformSpecificImplementation<
-            IOSFlutterLocalNotificationsPlugin>()
-        ?.requestPermissions(
-          alert: true,
-          badge: true,
-          sound: true,
-        );
-
-    return result ?? true;
-  }
 
   /// Agendar notificações semanais (domingo às 20h)
   Future<void> scheduleWeeklyNotifications({
