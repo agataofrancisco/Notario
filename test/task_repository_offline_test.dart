@@ -698,4 +698,18 @@ void main() {
     expect(found.map((t) => t.id).toSet(), {'today', 'overdue'});
     expect(await repository.getGuidanceTasks('user-2', now), isEmpty);
   });
+
+  test('reading a day goes straight to it through the index', () async {
+    await DatabaseHelper.ensureIndexes(database);
+    await DatabaseHelper.ensureIndexes(database); // Runs at every opening.
+    final plan = await database.rawQuery(
+      'EXPLAIN QUERY PLAN SELECT * FROM tasks '
+      'WHERE user_id = ? AND data_inicio >= ? AND data_inicio < ? '
+      'ORDER BY data_inicio ASC',
+      ['user-1', '2026-12-27', '2026-12-28'],
+    );
+    final detail = plan.map((row) => row['detail']).join(' ');
+    expect(detail, contains('idx_tasks_user_inicio'));
+    expect(detail, isNot(contains('TEMP B-TREE')));
+  });
 }

@@ -1,3 +1,4 @@
+import 'package:flutter/foundation.dart';
 import 'package:sqflite/sqflite.dart';
 import 'package:path/path.dart';
 
@@ -24,8 +25,17 @@ class DatabaseHelper {
       version: 8,
       onCreate: _createDB,
       onUpgrade: _onUpgrade,
+      onOpen: ensureIndexes,
     );
   }
+
+  /// Only speeds up reading, so it is added at opening instead of through a
+  /// new version: an older app can still open the same database.
+  @visibleForTesting
+  static Future<void> ensureIndexes(Database db) => db.execute(
+        'CREATE INDEX IF NOT EXISTS idx_tasks_user_inicio '
+        'ON tasks(user_id, data_inicio)',
+      );
 
   Future<void> _onUpgrade(Database db, int oldVersion, int newVersion) async {
     if (oldVersion < 2) {

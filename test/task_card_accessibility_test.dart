@@ -34,7 +34,7 @@ void main() {
       prioridade: Prioridade.alta,
       criadoEm: now.toUtc(),
       atualizadoEm: now.toUtc(),
-      deadline: now.add(const Duration(minutes: 60)),
+      deadline: AppTimeZone.at(now, 23, 59), // Always still today.
       syncStatus: SyncStatus.pending,
     );
 
@@ -42,10 +42,7 @@ void main() {
       home: Scaffold(body: TaskListItem(task: task)),
     ));
 
-    expect(
-        find.text(
-            'Prazo hoje, às ${_time(now.add(const Duration(minutes: 60)))}'),
-        findsOneWidget);
+    expect(find.text('Prazo hoje, às 23:59'), findsOneWidget);
     expect(find.text('Sincronização pendente'), findsOneWidget);
     expect(find.bySemanticsLabel(RegExp('Prazo: Prazo hoje')), findsOneWidget);
     expect(
@@ -177,5 +174,3 @@ void main() {
   });
 }
 
-String _time(DateTime value) =>
-    '${value.hour.toString().padLeft(2, '0')}:${value.minute.toString().padLeft(2, '0')}';

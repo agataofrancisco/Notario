@@ -25,7 +25,128 @@ class ExecutionScreen extends StatelessWidget {
         repository: context.read<TaskRepository>(),
         notificationService: NotificationService(),
       )..add(ExecutionStarted(task)),
-      child: const _ExecutionView(),
+      child: const _TickWhileVisible(child: _ExecutionView()),
+    );
+  }
+}
+
+/// Tells the session when the app leaves and returns to the screen.
+class _TickWhileVisible extends StatefulWidget {
+  final Widget child;
+
+  const _TickWhileVisible({required this.child});
+
+  @override
+  State<_TickWhileVisible> createState() => _TickWhileVisibleState();
+}
+
+class _TickWhileVisibleState extends State<_TickWhileVisible> {
+  late final AppLifecycleListener _lifecycle;
+
+  @override
+  void initState() {
+    super.initState();
+    final bloc = context.read<ExecutionBloc>();
+    _lifecycle = AppLifecycleListener(
+      onHide: () => bloc.setVisible(false),
+      onShow: () => bloc.setVisible(true),
+    );
+  }
+
+  @override
+  void dispose() {
+    _lifecycle.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) => widget.child;
+}
+
+/// The part of the screen that changes every second, kept apart so that
+/// nothing else is rebuilt or painted with it.
+class _FocusClock extends StatelessWidget {
+  const _FocusClock();
+
+  static String _formatTime(int totalSeconds) {
+    final minutes = totalSeconds ~/ 60;
+    final seconds = totalSeconds % 60;
+    return '${minutes.toString().padLeft(2, '0')}:${seconds.toString().padLeft(2, '0')}';
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return RepaintBoundary(
+      child: BlocBuilder<ExecutionBloc, ExecutionState>(
+        buildWhen: (_, state) => state.task != null,
+        builder: (context, state) {
+          final task = state.task;
+          if (task == null) return const SizedBox.shrink();
+          final totalSeconds = (task.duracaoMinutos) * 60;
+          final elapsed = state.elapsedSeconds;
+          // Calcular progresso inverso (vai diminuindo)
+          // Se elapsed > total (overtime), progresso fica cheio ou outra cor
+          final progress = totalSeconds <= 0
+              ? 0.0
+              : (1.0 - elapsed / totalSeconds).clamp(0.0, 1.0).toDouble();
+
+          final remainingSeconds = state.remainingSeconds;
+          final isOvertime = remainingSeconds < 0;
+
+          Color timerColor = Theme.of(context).colorScheme.primary;
+          if (progress < 0.2) timerColor = const Color(0xFF946200);
+          if (isOvertime) timerColor = Theme.of(context).colorScheme.error;
+          final timerSize =
+              (MediaQuery.sizeOf(context).width - 64).clamp(160.0, 240.0);
+
+          return Stack(
+            alignment: Alignment.center,
+            children: [
+              SizedBox(
+                width: timerSize,
+                height: timerSize,
+                child: HourglassTimer(
+                  progress: progress,
+                  size: timerSize,
+                  color: timerColor,
+                ),
+              ),
+              Semantics(
+                label:
+                    isOvertime ? 'Tempo extra' : 'Tempo restante',
+                value: _formatTime(isOvertime
+                    ? elapsed - totalSeconds
+                    : remainingSeconds),
+                child: ExcludeSemantics(
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Text(
+                        isOvertime ? 'TEMPO EXTRA' : 'RESTANTE',
+                        style: GoogleFonts.inter(
+                          color: Colors.grey,
+                          fontSize: 12,
+                          letterSpacing: 1.5,
+                        ),
+                      ),
+                      Text(
+                        _formatTime(isOvertime
+                            ? elapsed - totalSeconds
+                            : remainingSeconds),
+                        style: GoogleFonts.inter(
+                          fontSize: timerSize * 0.19,
+                          fontWeight: FontWeight.bold,
+                          color: timerColor,
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+            ],
+          );
+        },
+      ),
     );
   }
 }
@@ -43,12 +164,6 @@ class _ExecutionView extends StatelessWidget {
     } else {
       navigator.removeRoute(route);
     }
-  }
-
-  String _formatTime(int totalSeconds) {
-    final minutes = totalSeconds ~/ 60;
-    final seconds = totalSeconds % 60;
-    return '${minutes.toString().padLeft(2, '0')}:${seconds.toString().padLeft(2, '0')}';
   }
 
   @override
@@ -226,6 +341,9 @@ class _ExecutionView extends StatelessWidget {
           ],
         ),
         body: BlocBuilder<ExecutionBloc, ExecutionState>(
+          // The passing seconds only concern _FocusClock.
+          buildWhen: (previous, state) =>
+              previous is! ExecutionRunning || state is! ExecutionRunning,
           builder: (context, state) {
             if (state is ExecutionInitial) {
               return const Center(child: CircularProgressIndicator());
@@ -258,23 +376,6 @@ class _ExecutionView extends StatelessWidget {
             }
 
             final task = state.task!;
-            final totalSeconds = (task.duracaoMinutos) * 60;
-            final elapsed = state.elapsedSeconds;
-            // Calcular progresso inverso (vai diminuindo)
-            // Se elapsed > total (overtime), progresso fica cheio ou outra cor
-            final progress = totalSeconds <= 0
-                ? 0.0
-                : (1.0 - elapsed / totalSeconds).clamp(0.0, 1.0).toDouble();
-
-            final remainingSeconds = state.remainingSeconds;
-            final isOvertime = remainingSeconds < 0;
-
-            Color timerColor = Theme.of(context).colorScheme.primary;
-            if (progress < 0.2) timerColor = const Color(0xFF946200);
-            if (isOvertime) timerColor = Theme.of(context).colorScheme.error;
-            final timerSize =
-                (MediaQuery.sizeOf(context).width - 64).clamp(160.0, 240.0);
-
             final isFinishing = state is ExecutionFinishing;
 
             return Stack(
@@ -318,52 +419,7 @@ class _ExecutionView extends StatelessWidget {
                               ),
                             ),
                           ),
-                        Stack(
-                          alignment: Alignment.center,
-                          children: [
-                            SizedBox(
-                              width: timerSize,
-                              height: timerSize,
-                              child: HourglassTimer(
-                                progress: progress,
-                                size: timerSize,
-                                color: timerColor,
-                              ),
-                            ),
-                            Semantics(
-                              label:
-                                  isOvertime ? 'Tempo extra' : 'Tempo restante',
-                              value: _formatTime(isOvertime
-                                  ? elapsed - totalSeconds
-                                  : remainingSeconds),
-                              child: ExcludeSemantics(
-                                child: Column(
-                                  mainAxisSize: MainAxisSize.min,
-                                  children: [
-                                    Text(
-                                      isOvertime ? 'TEMPO EXTRA' : 'RESTANTE',
-                                      style: GoogleFonts.inter(
-                                        color: Colors.grey,
-                                        fontSize: 12,
-                                        letterSpacing: 1.5,
-                                      ),
-                                    ),
-                                    Text(
-                                      _formatTime(isOvertime
-                                          ? elapsed - totalSeconds
-                                          : remainingSeconds),
-                                      style: GoogleFonts.inter(
-                                        fontSize: timerSize * 0.19,
-                                        fontWeight: FontWeight.bold,
-                                        color: timerColor,
-                                      ),
-                                    ),
-                                  ],
-                                ),
-                              ),
-                            ),
-                          ],
-                        ),
+                        const _FocusClock(),
                         const SizedBox(height: 24),
                         Wrap(
                           alignment: WrapAlignment.center,

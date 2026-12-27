@@ -129,6 +129,7 @@ class ExecutionBloc extends Bloc<ExecutionEvent, ExecutionState> {
   static final Set<ExecutionBloc> _open = {};
   String? _focusedTaskId;
   bool _closing = false;
+  bool _visible = true;
 
   /// Whether a focus screen for this task is already open.
   static bool isFocusOpen(String taskId) =>
@@ -417,8 +418,45 @@ class ExecutionBloc extends Bloc<ExecutionEvent, ExecutionState> {
     }
   }
 
+  /// Follows whether the screen can be seen. Out of sight nothing ticks: the
+  /// notification counts by itself, and the app wakes only once, at the end.
+  void setVisible(bool visible) {
+    if (_visible == visible) return;
+    _visible = visible;
+    final task = state.task;
+    if (state is! ExecutionRunning || task == null) return;
+    if (!visible) {
+      _startTicker();
+      return;
+    }
+    // An end reached meanwhile was announced by the scheduled notification.
+    if (_currentElapsed() >= task.duracaoMinutos * 60) {
+      _timeExpiredNotified = true;
+    }
+    add(_ExecutionTicked(_currentElapsed()));
+    _startTicker();
+  }
+
+  /// Backs up the scheduled notification, which Android may deliver late when
+  /// exact alarms are refused.
+  void _waitForEnd() {
+    final total = (state.task?.duracaoMinutos ?? 0) * 60;
+    final left = total - _currentElapsed();
+    if (_timeExpiredNotified || left <= 0) return;
+    _timer = Timer(Duration(seconds: left), () {
+      // Android can freeze the app; by the time it wakes, the scheduled
+      // notification has done its job.
+      if (_currentElapsed() - total > 5) _timeExpiredNotified = true;
+      add(_ExecutionTicked(_currentElapsed()));
+    });
+  }
+
   void _startTicker() {
     _timer?.cancel();
+    if (!_visible) {
+      _waitForEnd();
+      return;
+    }
     _timer = Timer.periodic(const Duration(seconds: 1), (timer) {
       add(_ExecutionTicked(_currentElapsed()));
     });
