@@ -181,8 +181,11 @@ class GoogleCalendarService {
   /// Queries a single UTC interval whose civil boundaries are derived from
   /// Africa/Luanda. Pagination is mandatory here: a partial first page is not
   /// an offline cache.
+  ///
+  /// With [updatedSince], only events changed after that moment are returned.
   Future<List<calendar.Event>> getEventsForRange(
-      DateTime startInclusive, DateTime endExclusive) async {
+      DateTime startInclusive, DateTime endExclusive,
+      {DateTime? updatedSince}) async {
     if (_calendarApi == null) await initialize();
 
     try {
@@ -207,6 +210,7 @@ class GoogleCalendarService {
                   calendarId,
                   timeMin: startInclusive.toUtc(),
                   timeMax: endExclusive.toUtc(),
+                  updatedMin: updatedSince?.toUtc(),
                   singleEvents: true,
                   orderBy: 'startTime',
                   showDeleted: false,

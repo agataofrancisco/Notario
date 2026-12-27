@@ -53,7 +53,8 @@ class _FakeCalendarService extends GoogleCalendarService {
 
   @override
   Future<List<calendar_api.Event>> getEventsForRange(
-          DateTime startInclusive, DateTime endExclusive) async =>
+          DateTime startInclusive, DateTime endExclusive,
+      {DateTime? updatedSince}) async =>
       const [];
 
   @override
@@ -100,6 +101,15 @@ class _FakeCalendarService extends GoogleCalendarService {
     final error = updateError;
     if (error != null) throw error;
     return calendar_api.Event()..id = eventId;
+  }
+}
+
+extension on TaskRepository {
+  Future<Task> upsertImported(Task task) async {
+    await upsertImportedAll([task]);
+    return (await getByUserId(task.userId)).singleWhere((saved) =>
+        saved.googleEventId == task.googleEventId &&
+        saved.remoteType == task.remoteType);
   }
 }
 
@@ -620,5 +630,43 @@ void main() {
     await repository.pauseRunningFocus();
     expect(await repository.getRunningFocus(), isEmpty);
     expect(await repository.startFocusSession('paused'), 90);
+  });
+
+  test('importing reports and writes only what is new or different', () async {
+    Task event(String id, {String title = 'Reunião'}) => makeTask(
+          id: 'row-$id-$title',
+          googleId: id,
+          remoteType: 'google_calendar',
+        ).copyWith(titulo: title);
+
+    final first =
+        await repository.upsertImportedAll([event('a'), event('b')]);
+    expect(first.map((t) => t.googleEventId), ['a', 'b']);
+    final kept = await repository.getById(first.first.id);
+
+    final second = await repository
+        .upsertImportedAll([event('a'), event('b', title: 'Nova hora')]);
+    expect(second.single.id, first.last.id);
+    expect(second.single.titulo, 'Nova hora');
+    expect((await repository.getById(first.first.id))!.atualizadoEm,
+        kept!.atualizadoEm);
+    expect(await repository.getByUserId('user-1'), hasLength(2));
+  });
+
+  test('the same event seen in two calendars is stored once', () async {
+    final event =
+        makeTask(id: 'x', googleId: 'shared', remoteType: 'google_calendar');
+    await repository.upsertImportedAll([event, event.copyWith(id: 'y')]);
+    expect(await repository.getByUserId('user-1'), hasLength(1));
+  });
+
+  test('importing an unchanged event keeps its completion', () async {
+    final event =
+        makeTask(id: 'x', googleId: 'done', remoteType: 'google_calendar');
+    final saved = await repository.upsertImported(event);
+    await repository.completeTask(saved.id, 15);
+    await repository.markAsSynced(saved.id);
+    expect(await repository.upsertImportedAll([event]), isEmpty);
+    expect((await repository.getById(saved.id))!.isConcluida, isTrue);
   });
 }

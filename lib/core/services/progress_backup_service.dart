@@ -25,10 +25,10 @@ class ProgressBackupService {
 
   Future<void> sync(String userId) async {
     if (!isConfigured) return;
-    final token = await _authService.googleIdToken();
-    if (token == null) return;
     final events = await _repository.pending(userId);
     if (events.isEmpty) return;
+    final token = await _authService.googleIdToken();
+    if (token == null) return;
     final operationIds = events.map((event) => event.operationId).toList();
     await _repository.recordAttempt(operationIds);
     try {

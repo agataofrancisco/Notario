@@ -1,7 +1,10 @@
+import 'dart:async';
+
 import 'package:cloud_firestore/cloud_firestore.dart';
 import 'package:firebase_auth/firebase_auth.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:googleapis/calendar/v3.dart' as calendar_api;
+import 'package:googleapis/tasks/v1.dart' as google_tasks;
 import 'package:notario/core/config/app_timezone.dart';
 import 'package:notario/core/database/database_helper.dart';
 import 'package:notario/core/repositories/task_firestore_repository.dart';
@@ -32,6 +35,14 @@ class _Firestore implements FirebaseFirestore {
 
 class _Tasks extends TaskRepository {
   final pending = <Task>[];
+  final imported = <List<Task>>[];
+  List<Task> changed = [];
+  @override
+  Future<List<Task>> upsertImportedAll(List<Task> tasks) async {
+    imported.add(tasks);
+    return changed;
+  }
+
   final running = <({Task task, int elapsedSeconds})>[];
   @override
   Future<List<({Task task, int elapsedSeconds})>> getRunningFocus(
@@ -40,13 +51,23 @@ class _Tasks extends TaskRepository {
   @override
   Future<void> rollUnscheduledGoogleTasksToToday(String userId) async {}
   @override
-  Future<List<Task>> getFutureActive(String userId) async => pending;
+  Future<List<Task>> getFutureActive(String userId,
+          {Duration overdue = Duration.zero}) async =>
+      pending;
   @override
-  Future<List<Task>> getPendingSync(String userId) async => pending;
+  Future<List<Task>> getPendingSync(String userId) async {
+    onPendingSync?.call();
+    return onPendingSync == null ? pending : [];
+  }
+
+  void Function()? onPendingSync;
+  Completer<void>? deletesGate;
   @override
   Future<List<Map<String, dynamic>>> getPendingCalendarDeletes(
-          String userId) async =>
-      [];
+          String userId) async {
+    await deletesGate?.future;
+    return [];
+  }
   @override
   Future<void> acknowledgeSync(Task original, Task synced,
       {required bool fullySynced}) async {}
@@ -55,9 +76,32 @@ class _Tasks extends TaskRepository {
 class _Calendar extends GoogleCalendarService {
   _Calendar({required super.authService, required super.preferences});
   final reminders = <int>[];
+  final ranges = <(DateTime, DateTime)>[];
+  final changesAsked = <DateTime?>[];
+  Completer<void>? gate;
+  final events = <calendar_api.Event>[];
+  bool connected = true;
+  bool failing = false;
 
   @override
-  Future<bool> get isConnected async => true;
+  Future<List<calendar_api.Event>> getEventsForRange(
+      DateTime startInclusive, DateTime endExclusive,
+      {DateTime? updatedSince}) async {
+    ranges.add((startInclusive, endExclusive));
+    changesAsked.add(updatedSince);
+    await gate?.future;
+    if (failing) throw StateError('offline');
+    return events;
+  }
+
+  @override
+  Future<List<google_tasks.Task>> getTasksForRange(
+          DateTime startInclusive, DateTime endExclusive) async =>
+      [];
+
+
+  @override
+  Future<bool> get isConnected async => connected;
   @override
   Future<calendar_api.Event?> createEventFromTask({
     required String title,
@@ -92,6 +136,7 @@ void main() {
   late _Tasks tasks;
   late _Calendar calendar;
   late SyncService sync;
+  late SyncService Function() newSync;
 
   setUp(() async {
     sqfliteFfiInit();
@@ -120,7 +165,7 @@ void main() {
       authService: auth,
       preferences: await SharedPreferences.getInstance(),
     );
-    sync = SyncService(
+    newSync = () => SyncService(
       localRepository: tasks,
       firestoreRepository: TaskFirestoreRepository(firestore: _Firestore()),
       calendarService: calendar,
@@ -131,6 +176,7 @@ void main() {
       ),
       noteRepository: notes,
     );
+    sync = newSync();
   });
 
   tearDown(() async {
@@ -257,5 +303,191 @@ void main() {
     tasks.running.add((task: task(), elapsedSeconds: 60));
     await sync.restoreLocalNotifications('user-1');
     expect(channel.focusTimer!['payload'], 'execution:t1');
+  });
+
+  group('work done when the app opens', () {
+    calendar_api.Event event(int i) {
+      final start = DateTime.now().toUtc().add(Duration(days: 1 + i));
+      return calendar_api.Event()
+        ..id = 'e$i'
+        ..summary = 'Evento $i'
+        ..start = (calendar_api.EventDateTime()..dateTime = start)
+        ..end = (calendar_api.EventDateTime()
+          ..dateTime = start.add(const Duration(hours: 1)));
+    }
+
+    Future<void> lastRefresh(Duration ago) async {
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.setInt('google_cache_refreshed_at_v1_user-1',
+          DateTime.now().subtract(ago).millisecondsSinceEpoch);
+    }
+
+    int daysFromToday(DateTime moment) =>
+        moment.difference(AppTimeZone.dayStart(AppTimeZone.now())).inDays;
+
+    test('reads a year once and then only the days ahead and changes',
+        () async {
+      expect(await sync.refreshGoogleCache('user-1'), isTrue);
+      expect(daysFromToday(calendar.ranges.single.$1), -30);
+      expect(daysFromToday(calendar.ranges.single.$2), 366);
+      expect(calendar.changesAsked, [null]);
+
+      calendar.ranges.clear();
+      calendar.changesAsked.clear();
+      await lastRefresh(const Duration(hours: 2));
+      expect(await sync.refreshGoogleCache('user-1'), isTrue);
+      expect(daysFromToday(calendar.ranges.first.$1), -7);
+      expect(daysFromToday(calendar.ranges.first.$2), 31);
+      // Events moved out of that window are found through their change.
+      expect(daysFromToday(calendar.ranges.last.$2), 366);
+      expect(calendar.changesAsked.first, isNull);
+      expect(DateTime.now().difference(calendar.changesAsked.last!).inMinutes,
+          inInclusiveRange(119, 121));
+    });
+
+    test('reads everything again after a long absence', () async {
+      await lastRefresh(const Duration(days: 25));
+      await sync.refreshGoogleCache('user-1');
+      expect(calendar.changesAsked, [null]);
+      expect(daysFromToday(calendar.ranges.single.$2), 366);
+    });
+
+    test('a forced refresh is not swallowed by one already running',
+        () async {
+      await lastRefresh(const Duration(hours: 2));
+      calendar.gate = Completer<void>();
+      final normal = sync.refreshGoogleCache('user-1');
+      final forced = sync.refreshGoogleCache('user-1', force: true);
+      calendar.gate!.complete();
+      expect(await normal, isTrue);
+      expect(await forced, isTrue);
+      expect(calendar.ranges, hasLength(3)); // Two parts, then everything.
+    });
+
+    test('work saved during a sync is sent in the same round', () async {
+      var rounds = 0;
+      final gate = Completer<void>();
+      tasks.onPendingSync = () => rounds++;
+      tasks.deletesGate = gate;
+      final first = sync.syncUser('user-1');
+      await pumpEventQueue(); // The round is under way.
+      final second = sync.syncUser('user-1');
+      gate.complete();
+      await Future.wait([first, second]);
+      expect(rounds, 2);
+    });
+
+    test('a reminder Android is late to deliver is not removed', () async {
+      final service = NotificationService();
+      final due = AppTimeZone.now().add(const Duration(seconds: 1));
+      final late = task(minutesBefore: 0).copyWith(dataInicio: due);
+      await service.scheduleTaskNotifications(late);
+      await service.scheduleNoteReminder(
+          noteId: 'n', title: 'n', content: 'n', reminderTime: due);
+      await Future<void>.delayed(const Duration(milliseconds: 1100));
+      await service.restoreReminders(
+          tasks: [late], notes: [note('n', reminder: due)]);
+      expect(channel.payloads, ['note:n', 'task_start:t1']);
+    });
+
+    test('does not import again within half an hour', () async {
+      await sync.refreshGoogleCache('user-1');
+      expect(await sync.refreshGoogleCache('user-1'), isFalse);
+      expect(calendar.ranges, hasLength(1));
+      // Another person, or a request made by hand, is never held back.
+      expect(await sync.refreshGoogleCache('user-2'), isTrue);
+      expect(await sync.refreshGoogleCache('user-1', force: true), isTrue);
+      expect(calendar.ranges, hasLength(3));
+
+      await lastRefresh(const Duration(minutes: 31));
+      expect(await sync.refreshGoogleCache('user-1'), isTrue);
+    });
+
+    test('tries again soon after a failed import', () async {
+      calendar.failing = true;
+      expect(await sync.refreshGoogleCache('user-1'), isFalse);
+      calendar.failing = false;
+      expect(await sync.refreshGoogleCache('user-1'), isTrue);
+    });
+
+    test('stores everything at once and leaves unchanged reminders alone',
+        () async {
+      calendar.events.addAll([for (var i = 0; i < 20; i++) event(i)]);
+      channel.calls.clear();
+      await sync.refreshGoogleCache('user-1');
+      expect(tasks.imported.single, hasLength(20));
+      expect(channel.calls, isEmpty);
+
+      tasks.changed = [task()];
+      await sync.refreshGoogleCache('user-1', force: true);
+      expect(channel.payloads, ['task:t1', 'task_start:t1']);
+    });
+
+    test('days outside the window are imported once, when opened', () async {
+      final now = AppTimeZone.now();
+      expect(await sync.importDayIfNeeded('user-1', now), isFalse);
+      final far = now.add(const Duration(days: 60));
+      expect(await sync.importDayIfNeeded('user-1', far), isTrue);
+      expect(await sync.importDayIfNeeded('user-1', far), isFalse);
+      expect(calendar.ranges, hasLength(1));
+
+      final other = now.subtract(const Duration(days: 20));
+      calendar.failing = true;
+      expect(await sync.importDayIfNeeded('user-1', other), isFalse);
+      calendar.failing = false;
+      expect(await sync.importDayIfNeeded('user-1', other), isTrue);
+
+      calendar.connected = false;
+      expect(
+          await sync.importDayIfNeeded(
+              'user-1', now.add(const Duration(days: 90))),
+          isFalse);
+    });
+
+    test('restoring reminders asks Android for little', () async {
+      // Far imported events must not cost anything when nothing changed.
+      tasks.pending.addAll([
+        task(minutesBefore: 10),
+        for (var i = 0; i < 100; i++)
+          task(minutesBefore: 10).copyWith(
+            id: 'far$i',
+            remoteType: 'google_calendar',
+            dataInicio: AppTimeZone.now().add(Duration(days: 40 + i)),
+          ),
+      ]);
+      channel.calls.clear();
+      await sync.restoreLocalNotifications('user-1');
+      expect(channel.payloads, ['task:t1', 'task_start:t1']);
+      expect(channel.calls.length, lessThan(10));
+    });
+
+    test('restoring removes reminders nobody needs any more', () async {
+      final service = NotificationService();
+      await service
+          .scheduleTaskNotifications(task(minutesBefore: 10).copyWith(id: 'gone'));
+      await service.scheduleWeeklyPlanningReminder(userId: 'user-1');
+      await service.scheduleTimerNotifications(
+        taskId: 'focus',
+        title: 'Foco',
+        endTime: DateTime.now().add(const Duration(minutes: 3)),
+      );
+      await sync.restoreLocalNotifications('user-1');
+      expect(channel.payloads, ['timer_end:focus', 'weekly_planning:user-1']);
+    });
+
+    testWidgets('periodic sync stops when asked', (tester) async {
+      var rounds = 0;
+      tasks.onPendingSync = () => rounds++;
+      // Built here so that it runs on the test clock.
+      final sync = newSync();
+      sync.startPeriodicSync('user-1');
+      await tester.pump(const Duration(minutes: 5));
+      await tester.pump(const Duration(minutes: 5));
+      await tester.pump();
+      expect(rounds, 3);
+      sync.stopPeriodicSync();
+      await tester.pump(const Duration(hours: 1));
+      expect(rounds, 3);
+    });
   });
 }

@@ -1,5 +1,8 @@
 import 'dart:async';
 import 'package:flutter/foundation.dart';
+import 'package:googleapis/calendar/v3.dart' as calendar;
+import 'package:googleapis/tasks/v1.dart' as google_tasks;
+import 'package:shared_preferences/shared_preferences.dart';
 import 'package:uuid/uuid.dart';
 import '../../features/notes/data/repositories/note_repository.dart';
 import '../../features/tasks/data/repositories/task_repository.dart';
@@ -38,7 +41,8 @@ class SyncService {
   final ProgressBackupService _progressBackup;
   final NoteRepository _notes;
   final Map<String, Future<void>> _pendingSync = {};
-  final Map<String, Future<void>> _pendingCache = {};
+  final Set<String> _syncAgain = {};
+  final Map<String, Future<bool>> _pendingCache = {};
   bool _isSyncing = false;
   Timer? _syncTimer;
   Future<void> _remoteOperationQueue = Future<void>.value();
@@ -67,9 +71,19 @@ class SyncService {
   }
 
   Future<void> syncUser(String userId) {
-    return _pendingSync.putIfAbsent(userId, () {
-      return _serializeRemoteOperation(() => _syncUser(userId))
-          .whenComplete(() { _pendingSync.remove(userId); });
+    final running = _pendingSync[userId];
+    if (running != null) {
+      // That round may have read the pending work already; look once more.
+      _syncAgain.add(userId);
+      return running;
+    }
+    return _pendingSync[userId] = _serializeRemoteOperation(() async {
+      do {
+        _syncAgain.remove(userId);
+        await _syncUser(userId);
+      } while (_syncAgain.contains(userId));
+    }).whenComplete(() {
+      _pendingSync.remove(userId);
     });
   }
 
@@ -167,46 +181,115 @@ class SyncService {
   /// is safe at every app launch because notifications use stable IDs.
   Future<void> restoreLocalNotifications(String userId) async {
     await _local.rollUnscheduledGoogleTasksToToday(userId);
-    // Farthest first: imported events beyond the window give up their alarms
-    // before the nearest ones need them.
-    final tasks = await _local.getFutureActive(userId);
-    for (final task in tasks.reversed) {
-      await _notifications.scheduleTaskNotifications(task);
-    }
+    await _notifications.restoreReminders(
+      tasks: await _local.getFutureActive(userId,
+          overdue: NotificationService.lateDelivery),
+      notes: await _notes.getFutureReminders(userId,
+          overdue: NotificationService.lateDelivery),
+    );
     for (final focus in await _local.getRunningFocus(userId)) {
       await _notifications.showFocusRunning(focus.task,
           elapsedSeconds: focus.elapsedSeconds);
     }
-    for (final note in await _notes.getFutureReminders(userId)) {
-      await _notifications.scheduleNoteReminder(
-        noteId: note.id,
-        title: note.titulo,
-        content: note.conteudo,
-        reminderTime: note.lembrete!,
-      );
-    }
   }
 
-  /// Cache an offline planning window after login. Individual-day refreshes
-  /// remain available from the dashboard.
-  Future<void> refreshGoogleCache(String userId) {
+  /// Days read again on every refresh. Beyond them, only what changed in
+  /// Google since the last refresh is requested.
+  static const _daysBack = 7;
+  static const _daysAhead = 30;
+
+  /// Everything kept for offline use, read in full the first time.
+  static const _cacheDaysBack = 30;
+  static const _cacheDaysAhead = 365;
+  static const _refreshInterval = Duration(minutes: 30);
+
+  /// Google does not answer questions about changes much older than this.
+  static const _changesLimit = Duration(days: 20);
+
+  /// Days outside the window already imported since the app opened.
+  final Set<String> _importedDays = {};
+
+  /// Refreshes the offline copy of Google, at most every [_refreshInterval].
+  /// With [force], as after connecting an account, everything is read again.
+  /// Returns whether it was refreshed.
+  Future<bool> refreshGoogleCache(String userId, {bool force = false}) async {
+    if (force) {
+      await _pendingCache[userId];
+      _importedDays.clear();
+    }
     return _pendingCache.putIfAbsent(userId, () {
       return _serializeRemoteOperation(() async {
-        if (await _calendar.isConnected) await _refreshGoogleCache(userId);
-      }).whenComplete(() { _pendingCache.remove(userId); });
+        if (!await _calendar.isConnected) return false;
+        final preferences = await SharedPreferences.getInstance();
+        final key = 'google_cache_refreshed_at_v1_$userId';
+        final now = DateTime.now();
+        final stored = preferences.getInt(key);
+        DateTime? last;
+        if (!force && stored != null) {
+          last = DateTime.fromMillisecondsSinceEpoch(stored);
+          final age = now.difference(last);
+          if (!age.isNegative && age < _refreshInterval) return false;
+          if (age.isNegative || age > _changesLimit) last = null;
+        }
+        if (!await _refreshGoogleCache(userId, changedSince: last)) {
+          return false;
+        }
+        await preferences.setInt(key, now.millisecondsSinceEpoch);
+        return true;
+      }).whenComplete(() {
+        _pendingCache.remove(userId);
+      });
     });
   }
 
-  Future<void> _refreshGoogleCache(String userId) async {
-    final now = AppTimeZone.now();
+  Future<bool> _refreshGoogleCache(String userId,
+      {required DateTime? changedSince}) async {
+    final today = AppTimeZone.dayStart(AppTimeZone.now());
+    DateTime from(int days) =>
+        AppTimeZone.dayStartUtc(today.subtract(Duration(days: days)));
+    DateTime until(int days) =>
+        AppTimeZone.dayEndUtc(today.add(Duration(days: days)));
     try {
-      await _importGoogleRange(
-        userId,
-        AppTimeZone.dayStartUtc(now.subtract(const Duration(days: 30))),
-        AppTimeZone.dayEndUtc(now.add(const Duration(days: 365))),
-      );
+      final cacheStart = from(_cacheDaysBack);
+      final cacheEnd = until(_cacheDaysAhead);
+      final events = changedSince == null
+          ? await _calendar.getEventsForRange(cacheStart, cacheEnd)
+          : [
+              ...await _calendar.getEventsForRange(
+                  from(_daysBack), until(_daysAhead)),
+              // Catches events moved out of the window above.
+              ...await _calendar.getEventsForRange(cacheStart, cacheEnd,
+                  updatedSince: changedSince),
+            ];
+      // Google Tasks are always downloaded whole and filtered here, so a
+      // shorter range would only hide tasks without saving anything.
+      final tasks = await _calendar.getTasksForRange(cacheStart, cacheEnd);
+      await _storeImported(userId, events, tasks);
+      return true;
     } catch (error) {
       if (kDebugMode) debugPrint('Google cache refresh skipped: $error');
+      return false;
+    }
+  }
+
+  /// Imports a day outside the background window the first time it is opened.
+  /// Returns whether it was imported; failures are retried on the next visit.
+  Future<bool> importDayIfNeeded(String userId, DateTime date) async {
+    final today = AppTimeZone.dayStart(AppTimeZone.now());
+    final day = AppTimeZone.dayStart(date);
+    final distance = day.difference(today).inDays;
+    if (distance >= -_daysBack && distance <= _daysAhead) return false;
+    final key = '$userId ${day.toIso8601String()}';
+    if (_importedDays.contains(key) || !await _calendar.isConnected) {
+      return false;
+    }
+    try {
+      await importGoogleDay(userId, day);
+      _importedDays.add(key);
+      return true;
+    } catch (error) {
+      if (kDebugMode) debugPrint('Google day import skipped: $error');
+      return false;
     }
   }
 
@@ -224,20 +307,24 @@ class SyncService {
   }
 
   Future<void> _importGoogleDay(String userId, DateTime date) async {
-    await _importGoogleRange(
+    final start = AppTimeZone.dayStartUtc(date);
+    final end = AppTimeZone.dayEndUtc(date);
+    await _storeImported(
       userId,
-      AppTimeZone.dayStartUtc(date),
-      AppTimeZone.dayEndUtc(date),
+      await _calendar.getEventsForRange(start, end),
+      await _calendar.getTasksForRange(start, end),
     );
   }
 
-  Future<void> _importGoogleRange(
-      String userId, DateTime startInclusive, DateTime endExclusive) async {
+  Future<void> _storeImported(
+    String userId,
+    List<calendar.Event> events,
+    List<google_tasks.Task> remoteTasks,
+  ) async {
     final now = AppTimeZone.now().toUtc();
-    final events =
-        await _calendar.getEventsForRange(startInclusive, endExclusive);
+    final imported = <Task>[];
     for (final event in events) {
-      if (event.id == null) continue;
+      if (event.id == null || event.status == 'cancelled') continue;
       final timing = GoogleCalendarEventTiming.fromGoogle(
         timedStart: event.start?.dateTime,
         timedEnd: event.end?.dateTime,
@@ -245,7 +332,7 @@ class SyncService {
       );
       if (timing == null) continue;
       final description = toPlainText(event.description);
-      final task = Task(
+      imported.add(Task(
           id: const Uuid().v4(),
           userId: userId,
           googleEventId: event.id,
@@ -259,18 +346,14 @@ class SyncService {
           criadoEm: now,
           atualizadoEm: now,
           remoteType: 'google_calendar',
-          googleCalendarSynced: true);
-      await _notifications
-          .scheduleTaskNotifications(await _local.upsertImported(task));
+          googleCalendarSynced: true));
     }
-    final remoteTasks =
-        await _calendar.getTasksForRange(startInclusive, endExclusive);
     for (final remote in remoteTasks) {
       if (remote.id == null) continue;
       final due = GoogleTaskTimeMapper.plannedStart(remote.due) ??
           GoogleTaskTimeMapper.unscheduledStart(AppTimeZone.now());
       final description = toPlainText(remote.notes);
-      final task = Task(
+      imported.add(Task(
           id: const Uuid().v4(),
           userId: userId,
           googleEventId: remote.id,
@@ -285,9 +368,10 @@ class SyncService {
           atualizadoEm: now,
           deadline: GoogleTaskTimeMapper.deadline(remote.due),
           remoteType: 'google_task',
-          googleCalendarSynced: true);
-      await _notifications
-          .scheduleTaskNotifications(await _local.upsertImported(task));
+          googleCalendarSynced: true));
+    }
+    for (final task in await _local.upsertImportedAll(imported)) {
+      await _notifications.scheduleTaskNotifications(task);
     }
   }
 }

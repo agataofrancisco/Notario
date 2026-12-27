@@ -15,6 +15,9 @@ class FakeNotificationChannel {
   bool exactAlarmsAllowed = true;
   bool notificationsEnabled = true;
   bool failing = false;
+
+  /// Every call that reached Android, to measure how much work was asked.
+  final List<String> calls = [];
   int exactAlarmRequests = 0;
 
   /// Android refuses more concurrent alarms than this for one app.
@@ -50,6 +53,7 @@ class FakeNotificationChannel {
   }
 
   Future<Object?> _handle(MethodCall call) async {
+    calls.add(call.method);
     switch (call.method) {
       case 'initialize':
       case 'requestNotificationsPermission':
@@ -74,6 +78,16 @@ class FakeNotificationChannel {
     if (failing) throw PlatformException(code: 'unavailable');
     final arguments = call.arguments as Map<Object?, Object?>?;
     switch (call.method) {
+      case 'pendingNotificationRequests':
+        return [
+          for (final entry in scheduled.entries)
+            {
+              'id': entry.key,
+              'title': entry.value['title'],
+              'body': entry.value['body'],
+              'payload': entry.value['payload'],
+            },
+        ];
       case 'zonedSchedule':
         final specifics =
             arguments!['platformSpecifics']! as Map<Object?, Object?>;

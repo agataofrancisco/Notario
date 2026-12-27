@@ -49,8 +49,10 @@ class NoteRepository {
   }
 
   /// Durable source for reminder recovery after app restart.
-  Future<List<Note>> getFutureReminders(String userId) async {
-    final now = AppTimeZone.now();
+  /// [overdue] also includes reminders that were due up to that long ago.
+  Future<List<Note>> getFutureReminders(String userId,
+      {Duration overdue = Duration.zero}) async {
+    final now = AppTimeZone.now().subtract(overdue);
     return (await getByUserId(userId))
         .where((note) => note.lembrete?.isAfter(now) ?? false)
         .toList()

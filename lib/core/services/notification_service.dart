@@ -2,6 +2,7 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter_local_notifications/flutter_local_notifications.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:timezone/timezone.dart' as tz;
+import '../../features/notes/domain/entities/note.dart';
 import '../../features/tasks/domain/entities/task.dart';
 import '../config/app_timezone.dart';
 
@@ -32,6 +33,15 @@ enum ReminderOutcome {
   String appendTo(String message) =>
       warning == null ? message : '$message $warning';
 }
+
+typedef _Reminder = ({
+  String key,
+  String title,
+  String body,
+  DateTime when,
+  NotificationDetails details,
+  String payload,
+});
 
 /// Buttons of the focus timer notification.
 const focusPauseAction = 'focus_pause';
@@ -181,51 +191,12 @@ class NotificationService {
   /// Replaces the reminder and start notifications of [task]. A task that is
   /// no longer active is left without any. Never throws: a notification
   /// problem must not undo work already saved.
-  Future<ReminderOutcome> scheduleTaskNotifications(Task task) async {
-    try {
-      if (!_initialized) await initialize();
-      await _notifications.cancel(_stableId('reminder:${task.id}'));
-      await _notifications.cancel(_stableId('start:${task.id}'));
-      if (!task.isPendente && !task.isEmExecucao) return ReminderOutcome.none;
-
-      final start = task.dataInicio;
-      final now = AppTimeZone.now();
-      if (!start.isAfter(now)) return ReminderOutcome.none;
-      if (task.remoteType != 'local' &&
-          start.isAfter(now.add(_importedHorizon))) {
-        return ReminderOutcome.none;
-      }
-
-      final mode = await _scheduleMode();
-      final minutesBefore = task.avisoAntesMinutos;
-      final reminder = start.subtract(Duration(minutes: minutesBefore));
-      if (minutesBefore > 0 && reminder.isAfter(now)) {
-        await _zonedSchedule(
-          key: 'reminder:${task.id}',
-          title: 'Tarefa em $minutesBefore minutos',
-          body: task.titulo,
-          when: reminder,
-          mode: mode,
-          details: _highPriorityDetails('task_reminders',
-              'Lembretes de Tarefas', 'Notificações para lembrar de tarefas próximas'),
-          payload: 'task:${task.id}',
-        );
-      }
-      await _zonedSchedule(
-        key: 'start:${task.id}',
-        title: 'Hora da tarefa! ⏰',
-        body: task.titulo,
-        when: start,
-        mode: mode,
-        details: _highPriorityDetails('task_start', 'Início de Tarefas',
-            'Notificações no horário da tarefa'),
-        payload: 'task_start:${task.id}',
+  Future<ReminderOutcome> scheduleTaskNotifications(Task task) =>
+      _replaceReminders(
+        'task ${task.id}',
+        keys: ['reminder:${task.id}', 'start:${task.id}'],
+        reminders: _remindersOf(task, AppTimeZone.now()),
       );
-      return await _outcomeFor(mode);
-    } catch (error) {
-      return _failure('task ${task.id}', error);
-    }
-  }
 
   /// Replaces the reminder of a note. Never throws, for the same reason as
   /// [scheduleTaskNotifications].
@@ -234,28 +205,150 @@ class NotificationService {
     required String title,
     required String content,
     required DateTime reminderTime,
+  }) =>
+      _replaceReminders(
+        'note $noteId',
+        keys: ['note:$noteId'],
+        reminders: _noteReminder(
+            noteId, title, content, reminderTime, AppTimeZone.now()),
+      );
+
+  Future<ReminderOutcome> _replaceReminders(
+    String subject, {
+    required List<String> keys,
+    required List<_Reminder> reminders,
   }) async {
     try {
       if (!_initialized) await initialize();
-      await _notifications.cancel(_stableId('note:$noteId'));
-      if (!reminderTime.isAfter(AppTimeZone.now())) return ReminderOutcome.none;
-
+      for (final key in keys) {
+        await _notifications.cancel(_stableId(key));
+      }
+      if (reminders.isEmpty) return ReminderOutcome.none;
       final mode = await _scheduleMode();
-      await _zonedSchedule(
-        key: 'note:$noteId',
-        title: title,
-        body: content,
-        when: reminderTime,
-        mode: mode,
-        details: _highPriorityDetails('note_reminders', 'Lembretes de Notas',
-            'Notificações para lembretes de notas'),
-        payload: 'note:$noteId',
-      );
+      for (final reminder in reminders) {
+        await _schedule(reminder, mode);
+      }
       return await _outcomeFor(mode);
     } catch (error) {
-      return _failure('note $noteId', error);
+      return _failure(subject, error);
     }
   }
+
+  /// Brings the scheduled reminders in line with what is stored, asking
+  /// Android only for what is needed: one listing, the removal of reminders
+  /// that no longer apply and the ones still ahead, nearest first.
+  Future<void> restoreReminders({
+    required List<Task> tasks,
+    required List<Note> notes,
+  }) =>
+      _guarded('reminder restoration', () async {
+        if (!_initialized) await initialize();
+        final now = AppTimeZone.now();
+        final wanted = [
+          for (final task in tasks) ..._remindersOf(task, now),
+          for (final note in notes)
+            if (note.lembrete != null)
+              ..._noteReminder(
+                  note.id, note.titulo, note.conteudo, note.lembrete!, now),
+        ]..sort((a, b) => a.when.compareTo(b.when));
+
+        final keptIds = {
+          for (final item in wanted) _stableId(item.key),
+          // Without exact alarms Android may still be about to deliver these.
+          for (final task in tasks)
+            if (task.isPendente || task.isEmExecucao) ...[
+              if (!task.dataInicio
+                  .subtract(Duration(minutes: task.avisoAntesMinutos))
+                  .isAfter(now))
+                _stableId('reminder:${task.id}'),
+              if (!task.dataInicio.isAfter(now)) _stableId('start:${task.id}'),
+            ],
+          for (final note in notes)
+            if (!(note.lembrete?.isAfter(now) ?? true))
+              _stableId('note:${note.id}'),
+        };
+        for (final pending
+            in await _notifications.pendingNotificationRequests()) {
+          final payload = pending.payload ?? '';
+          final isReminder = _reminderPayloads.any(payload.startsWith);
+          if (isReminder && !keptIds.contains(pending.id)) {
+            await _notifications.cancel(pending.id);
+          }
+        }
+
+        if (wanted.isEmpty) return;
+        final mode = await _scheduleMode();
+        for (final reminder in wanted) {
+          await _guarded(reminder.key, () => _schedule(reminder, mode));
+        }
+      });
+
+  /// How long after its time a reminder may still be on its way.
+  static const lateDelivery = Duration(hours: 24);
+
+  static const _reminderPayloads = ['task:', 'task_start:', 'note:'];
+
+  /// The notifications a task should have from [now] on.
+  List<_Reminder> _remindersOf(Task task, DateTime now) {
+    final start = task.dataInicio;
+    if (!task.isPendente && !task.isEmExecucao) return const [];
+    if (!start.isAfter(now)) return const [];
+    if (task.remoteType != 'local' &&
+        start.isAfter(now.add(_importedHorizon))) {
+      return const [];
+    }
+    final minutesBefore = task.avisoAntesMinutos;
+    final early = start.subtract(Duration(minutes: minutesBefore));
+    return [
+      if (minutesBefore > 0 && early.isAfter(now))
+        (
+          key: 'reminder:${task.id}',
+          title: 'Tarefa em $minutesBefore minutos',
+          body: task.titulo,
+          when: early,
+          details: _highPriorityDetails(
+              'task_reminders',
+              'Lembretes de Tarefas',
+              'Notificações para lembrar de tarefas próximas'),
+          payload: 'task:${task.id}',
+        ),
+      (
+        key: 'start:${task.id}',
+        title: 'Hora da tarefa! ⏰',
+        body: task.titulo,
+        when: start,
+        details: _highPriorityDetails('task_start', 'Início de Tarefas',
+            'Notificações no horário da tarefa'),
+        payload: 'task_start:${task.id}',
+      ),
+    ];
+  }
+
+  List<_Reminder> _noteReminder(String noteId, String title, String content,
+          DateTime when, DateTime now) =>
+      [
+        if (when.isAfter(now))
+          (
+            key: 'note:$noteId',
+            title: title,
+            body: content,
+            when: when,
+            details: _highPriorityDetails('note_reminders',
+                'Lembretes de Notas', 'Notificações para lembretes de notas'),
+            payload: 'note:$noteId',
+          ),
+      ];
+
+  Future<void> _schedule(_Reminder reminder, AndroidScheduleMode mode) =>
+      _zonedSchedule(
+        key: reminder.key,
+        title: reminder.title,
+        body: reminder.body,
+        when: reminder.when,
+        mode: mode,
+        details: reminder.details,
+        payload: reminder.payload,
+      );
 
   /// Exact alarms can be refused by the person or by Android itself. A late
   /// notification is better than none.

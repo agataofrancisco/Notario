@@ -29,7 +29,8 @@ class DashboardScreen extends StatefulWidget {
   State<DashboardScreen> createState() => _DashboardScreenState();
 }
 
-class _DashboardScreenState extends State<DashboardScreen> {
+class _DashboardScreenState extends State<DashboardScreen>
+    with WidgetsBindingObserver {
   int _currentIndex = 0;
   DateTime _selectedDate = AppTimeZone.now();
   String? _googleAgendaError;
@@ -39,6 +40,8 @@ class _DashboardScreenState extends State<DashboardScreen> {
   late final SyncService _syncService;
   late final WeeklyNotificationService _weeklyService;
   Timer? _dateLoadDebounce;
+  bool _sessionReady = false;
+  DateTime? _remindersRestoredOn;
 
   @override
   void initState() {
@@ -47,6 +50,7 @@ class _DashboardScreenState extends State<DashboardScreen> {
     _weeklyService = context.read<WeeklyNotificationService>();
     _loadTasksForSelectedDate();
     storedFocusChanges.addListener(_loadTasksForSelectedDate);
+    WidgetsBinding.instance.addObserver(this);
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (mounted) unawaited(_initializeSession());
     });
@@ -55,6 +59,7 @@ class _DashboardScreenState extends State<DashboardScreen> {
   @override
   void dispose() {
     storedFocusChanges.removeListener(_loadTasksForSelectedDate);
+    WidgetsBinding.instance.removeObserver(this);
     _dateLoadDebounce?.cancel();
     _syncService.stopPeriodicSync();
     _weeklyService.stop();
@@ -80,20 +85,52 @@ class _DashboardScreenState extends State<DashboardScreen> {
       debugPrint('Weekly maintenance deferred: $error');
     }
     if (!mounted) return;
-    try {
-      await _syncService.restoreLocalNotifications(userId);
-    } catch (error) {
-      debugPrint('Reminder restoration deferred: $error');
-    }
-    if (!mounted) return;
-    try {
-      await _syncService.refreshGoogleCache(userId);
+    _sessionReady = true;
+    await _syncWhileVisible(userId);
+  }
+
+  /// Google is only contacted while the app is on screen.
+  Future<void> _syncWhileVisible(String userId) async {
+    final state = WidgetsBinding.instance.lifecycleState;
+    if (state != null && state != AppLifecycleState.resumed) return;
+    // Once a day, so that events getting closer receive their reminders even
+    // if the app is never closed.
+    final today = AppTimeZone.now();
+    if (!DateUtils.isSameDay(_remindersRestoredOn, today)) {
+      _remindersRestoredOn = today;
+      try {
+        await _syncService.restoreLocalNotifications(userId);
+      } catch (error) {
+        debugPrint('Reminder restoration deferred: $error');
+      }
       if (!mounted) return;
-      _loadTasksForSelectedDate();
-    } catch (error) {
-      debugPrint('Google cache deferred: $error');
     }
-    if (mounted) _syncService.startPeriodicSync(userId);
+    _syncService.startPeriodicSync(userId);
+    final imported = await _syncService.refreshGoogleCache(userId);
+    if (imported && mounted) _loadTasksForSelectedDate();
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.paused) {
+      _syncService.stopPeriodicSync();
+    } else if (state == AppLifecycleState.resumed && _sessionReady) {
+      final auth = context.read<AuthBloc>().state;
+      if (auth is AuthAuthenticated) {
+        unawaited(_syncWhileVisible(auth.user.uid));
+      }
+    }
+  }
+
+  Future<void> _importSelectedDayIfNeeded() async {
+    final auth = context.read<AuthBloc>().state;
+    if (auth is! AuthAuthenticated) return;
+    final date = _selectedDate;
+    final imported =
+        await _syncService.importDayIfNeeded(auth.user.uid, date);
+    if (imported && mounted && DateUtils.isSameDay(date, _selectedDate)) {
+      _loadTasksForSelectedDate();
+    }
   }
 
   void _loadTasksForSelectedDate() {
@@ -179,7 +216,7 @@ class _DashboardScreenState extends State<DashboardScreen> {
 
   Future<void> _refreshAfterConnect(SyncService sync, String userId) async {
     try {
-      await sync.refreshGoogleCache(userId);
+      await sync.refreshGoogleCache(userId, force: true);
       if (!mounted) return;
       _loadTasksForSelectedDate();
       await sync.syncUser(userId);
@@ -275,6 +312,11 @@ class _DashboardScreenState extends State<DashboardScreen> {
       listener: (context, state) {
         if (state is TaskOperationSuccess) {
           _loadTasksForSelectedDate();
+          // Sent right away; the timer only retries what failed.
+          final auth = context.read<AuthBloc>().state;
+          if (auth is AuthAuthenticated) {
+            unawaited(_syncService.syncUser(auth.user.uid));
+          }
         }
       },
       child: RefreshIndicator(
@@ -340,7 +382,9 @@ class _DashboardScreenState extends State<DashboardScreen> {
                           _dateLoadDebounce = Timer(
                             const Duration(milliseconds: 150),
                             () {
-                              if (mounted) _loadTasksForSelectedDate();
+                              if (!mounted) return;
+                              _loadTasksForSelectedDate();
+                              unawaited(_importSelectedDayIfNeeded());
                             },
                           );
                         },

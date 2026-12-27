@@ -294,36 +294,49 @@ class TaskRepository {
   /// Import is idempotent by the Google ID. It intentionally does not mark a
   /// remote record as pending: downloading from Google must work offline later
   /// without echoing the item back as a newly-created event.
-  Future<Task> upsertImported(Task task) async {
+  Future<List<Task>> upsertImportedAll(List<Task> tasks) async {
+    if (tasks.isEmpty) return const [];
     final db = await _dbHelper.database;
-    final imported = task.copyWith(
-      syncStatus: SyncStatus.synced,
-      googleCalendarSynced: true,
-    );
-    final existing = imported.googleEventId == null
-        ? <Map<String, Object?>>[]
-        : await db.query('tasks',
-            where: 'user_id = ? AND google_event_id = ? AND remote_type = ?',
-            whereArgs: [
-                imported.userId,
-                imported.googleEventId,
-                imported.remoteType
-              ]);
-    if (existing.isEmpty) {
-      await db.insert('tasks', imported.toMap());
-      return imported;
-    } else {
-      // Do not overwrite a local completion waiting to be sent to Google.
-      final local = Task.fromMap(existing.first);
-      if (local.syncStatus != SyncStatus.pending) {
-        final saved = imported.copyWith(id: local.id);
-        await db.update('tasks', saved.toMap(),
-            where: 'id = ?', whereArgs: [local.id]);
-        return saved;
+    String keyOf(Task task) => '${task.remoteType}:${task.googleEventId}';
+    final rows = await db.query('tasks',
+        where: 'user_id = ? AND google_event_id IS NOT NULL',
+        whereArgs: [tasks.first.userId]);
+    final stored = {for (final task in rows.map(Task.fromMap)) keyOf(task): task};
+
+    final changed = <String, Task>{};
+    final batch = db.batch();
+    for (final task in tasks) {
+      final imported = task.copyWith(
+        syncStatus: SyncStatus.synced,
+        googleCalendarSynced: true,
+      );
+      final key = keyOf(imported);
+      final local = stored[key];
+      if (local == null) {
+        batch.insert('tasks', imported.toMap());
+        stored[key] = changed[key] = imported;
+        continue;
       }
-      return local;
+      // Do not overwrite a local completion waiting to be sent to Google.
+      if (local.syncStatus == SyncStatus.pending) continue;
+      if (_hasSameContent(local, imported)) continue;
+      final saved = imported.copyWith(id: local.id);
+      batch.update('tasks', saved.toMap(),
+          where: 'id = ?', whereArgs: [local.id]);
+      stored[key] = changed[key] = saved;
     }
+    if (changed.isNotEmpty) await batch.commit(noResult: true);
+    return changed.values.toList();
   }
+
+  /// Whether Google still says what is already stored.
+  static bool _hasSameContent(Task local, Task imported) =>
+      local.titulo == imported.titulo &&
+      local.descricao == imported.descricao &&
+      local.duracaoMinutos == imported.duracaoMinutos &&
+      local.dataInicio.isAtSameMomentAs(imported.dataInicio) &&
+      local.deadline?.millisecondsSinceEpoch ==
+          imported.deadline?.millisecondsSinceEpoch;
 
   Stream<List<Task>> watchUserTasks(String userId) async* {
     yield await getByUserId(userId);
@@ -396,14 +409,17 @@ class TaskRepository {
 
   /// Durable source for reminder recovery after app restart. Completed and
   /// cancelled work must never produce a new notification.
-  Future<List<Task>> getFutureActive(String userId) async {
+  ///
+  /// [overdue] also includes tasks that started up to that long ago.
+  Future<List<Task>> getFutureActive(String userId,
+      {Duration overdue = Duration.zero}) async {
     final db = await _dbHelper.database;
     final maps = await db.query(
       'tasks',
       where: 'user_id = ? AND data_inicio >= ? AND estado IN (?, ?)',
       whereArgs: [
         userId,
-        AppTimeZone.now().toUtc().toIso8601String(),
+        AppTimeZone.now().subtract(overdue).toUtc().toIso8601String(),
         EstadoTarefa.pendente.toJson(),
         EstadoTarefa.emExecucao.toJson(),
       ],
